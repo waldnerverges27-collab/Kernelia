@@ -1,0 +1,56 @@
+=== KERNELIA DIAGNOSTIC REPORT ===
+Fecha: 2026-12-08T13:37:49-0500
+Dispositivo: nubia NX729J
+Android: 15 (API 35) | targetSdk=36
+ABIs: arm64-v8a, armeabi-v7a, armeabi
+libkpty.so cargada: true 
+nativeLibraryDir: /data/app/~~bx11OZyb8UfN8xC6RZPL2w==/com.aistudio.kernelia.krmxzt-ygf64Yu47nNLtS5xaB8qhQ==/lib/arm64
+filesDir: /data/user/0/com.aistudio.kernelia.krmxzt/files
+SELinux dominio: u:r:untrusted_app:s0:c239,c257,c512,c768 | enforcing: no legible
+Montaje /data: /: [ro,relatime] | /data: [rw,nosuid,nodev,noatime]
+
+--- Binarios inspeccionados ---
+* libkpty.so: exists=true, mode=0755, size=16488, elf=ELF64 aarch64 ET_DYN (PIE/shared)
+  path=/data/app/~~bx11OZyb8UfN8xC6RZPL2w==/com.aistudio.kernelia.krmxzt-ygf64Yu47nNLtS5xaB8qhQ==/lib/arm64/libkpty.so
+* libbusybox.so (nativeLibraryDir): exists=false, mode=---, size=0, elf=no existe
+  path=/data/app/~~bx11OZyb8UfN8xC6RZPL2w==/com.aistudio.kernelia.krmxzt-ygf64Yu47nNLtS5xaB8qhQ==/lib/arm64/libbusybox.so
+* rootfs/bin/busybox: exists=false, mode=---, size=0, elf=no existe
+  path=/data/user/0/com.aistudio.kernelia.krmxzt/files/kernelia/cartuchos/base-0.1.0/rootfs/bin/busybox
+* /system/bin/sh: exists=true, mode=0755, size=314480, elf=ELF64 aarch64 ET_DYN (PIE/shared)
+  path=/system/bin/sh
+
+--- Pruebas de syscalls paso a paso ---
+[1. /system/bin/sh] /system/bin/sh
+  Nota: Error desconocido al lanzar PTY
+    - open_ptmx: OK (0)
+    - tiocsptlck: OK (0)
+    - tiocgptn: OK (0)
+    - open_slave: OK (0)
+    - pipe_cloexec: OK (0)
+    - fork: OK (0)
+    - setsid: OK (0)
+    - tiocsctty: OK (0)
+    - chdir: OK (0)
+    - execve_direct: OK (0)
+    - memfd_create: OMITIDO
+    - memfd_write: OMITIDO
+    - execveat_memfd: OMITIDO
+    - execve_proc_fd: OMITIDO
+[2. libbusybox.so (nativeLibraryDir)] /data/app/~~bx11OZyb8UfN8xC6RZPL2w==/com.aistudio.kernelia.krmxzt-ygf64Yu47nNLtS5xaB8qhQ==/lib/arm64/libbusybox.so
+  Nota: No encontrado en nativeLibraryDir (APK actual sin libbusybox.so precompilado).
+[3. Probe en filesDir (app_data_file)] /data/user/0/com.aistudio.kernelia.krmxzt/files/kernelia_exec_probe.sh
+  Nota: Paso 'execve_direct' devolvió errno 13 (Permission denied)
+    - open_ptmx: OK (0)
+    - tiocsptlck: OK (0)
+    - tiocgptn: OK (0)
+    - open_slave: OK (0)
+    - pipe_cloexec: OK (0)
+    - fork: OK (0)
+    - setsid: OK (0)
+    - tiocsctty: OK (0)
+    - chdir: OK (0)
+    - execve_direct: ERRNO 13 (Permission denied)
+    - memfd_create: OK (0)
+    - memfd_write: OK (0)
+    - execveat_memfd: ERRNO 13 (Permission denied)
+    - execve_proc_fd: ERRNO 13 (Permission denied)

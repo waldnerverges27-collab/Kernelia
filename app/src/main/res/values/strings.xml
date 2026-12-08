@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">Kernelia</string>
+    <string name="nav_cartuchos">Cartuchos</string>
+    <string name="nav_terminal">Terminal</string>
+    <string name="nav_archivos">Archivos</string>
+    <string name="nav_diagnostico">Diagnóstico</string>
+    <string name="banner_desc">Arquitectura de cartuchos Linux Kernelia</string>
+    <string name="action_copy_report">Copiar reporte completo</string>
+    <string name="action_run_probe">Ejecutar diagnóstico</string>
+    <string name="action_clone">Clonar cartucho</string>
+    <string name="action_open_terminal">Abrir terminal</string>
+</resources>

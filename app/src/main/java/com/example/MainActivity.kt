@@ -1,0 +1,201 @@
+package com.example
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material.icons.outlined.BugReport
+import androidx.compose.material.icons.outlined.FolderOpen
+import androidx.compose.material.icons.outlined.Layers
+import androidx.compose.material.icons.outlined.Terminal
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationRail
+import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.ui.screens.CartridgesScreen
+import com.example.ui.screens.DiagnosticsScreen
+import com.example.ui.screens.FilesScreen
+import com.example.ui.screens.TerminalScreen
+import com.example.ui.theme.KerneliaTheme
+
+enum class KerneliaTab(
+  val titleRes: Int,
+  val selectedIcon: ImageVector,
+  val unselectedIcon: ImageVector,
+  val testTag: String,
+) {
+  CARTRIDGES(R.string.nav_cartuchos, Icons.Filled.Layers, Icons.Outlined.Layers, "nav_cartuchos"),
+  TERMINAL(R.string.nav_terminal, Icons.Filled.Terminal, Icons.Outlined.Terminal, "nav_terminal"),
+  FILES(R.string.nav_archivos, Icons.Filled.FolderOpen, Icons.Outlined.FolderOpen, "nav_archivos"),
+  DIAGNOSTICS(R.string.nav_diagnostico, Icons.Filled.BugReport, Icons.Outlined.BugReport, "nav_diagnostico"),
+}
+
+class MainActivity : ComponentActivity() {
+  override fun onCreate(savedInstanceState: Bundle?) {
+    super.onCreate(savedInstanceState)
+    enableEdgeToEdge()
+    setContent {
+      KerneliaTheme {
+        KerneliaApp()
+      }
+    }
+  }
+}
+
+@Composable
+fun KerneliaApp(
+  viewModel: KerneliaViewModel = viewModel(),
+) {
+  val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+  var currentTab by rememberSaveable { mutableStateOf(KerneliaTab.CARTRIDGES) }
+
+  if (currentTab != KerneliaTab.CARTRIDGES) {
+    BackHandler { currentTab = KerneliaTab.CARTRIDGES }
+  }
+
+  BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+    val useRail = maxWidth >= 600.dp
+
+    Scaffold(
+      containerColor = MaterialTheme.colorScheme.background,
+      contentWindowInsets = WindowInsets.safeDrawing,
+      bottomBar = {
+        if (!useRail) {
+          NavigationBar {
+            KerneliaTab.entries.forEach { tab ->
+              val selected = currentTab == tab
+              NavigationBarItem(
+                selected = selected,
+                onClick = { currentTab = tab },
+                icon = {
+                  Icon(
+                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                    contentDescription = stringResource(tab.titleRes),
+                  )
+                },
+                label = { Text(stringResource(tab.titleRes)) },
+                modifier = Modifier.testTag(tab.testTag),
+              )
+            }
+          }
+        }
+      },
+    ) { innerPadding ->
+      Row(
+        modifier = Modifier
+          .fillMaxSize()
+          .padding(innerPadding),
+      ) {
+        if (useRail) {
+          NavigationRail {
+            KerneliaTab.entries.forEach { tab ->
+              val selected = currentTab == tab
+              NavigationRailItem(
+                selected = selected,
+                onClick = { currentTab = tab },
+                icon = {
+                  Icon(
+                    imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                    contentDescription = stringResource(tab.titleRes),
+                  )
+                },
+                label = { Text(stringResource(tab.titleRes)) },
+                modifier = Modifier.testTag(tab.testTag),
+              )
+            }
+          }
+        }
+
+        when (currentTab) {
+          KerneliaTab.CARTRIDGES -> CartridgesScreen(
+            cartridges = uiState.cartridges,
+            activeCartridgeId = uiState.activeCartridgeId,
+            isAlpineInstalled = uiState.isAlpineInstalled,
+            alpineVersion = uiState.alpineVersion,
+            isInstallingAlpine = uiState.isInstallingAlpine,
+            alpineInstallProgress = uiState.alpineInstallProgress,
+            alpineInstallError = uiState.alpineInstallError,
+            onInstallAlpine = { url -> viewModel.installAlpineRootfs(url) },
+            onSelectCartridge = { viewModel.selectCartridge(it.id) },
+            onOpenTerminal = { cartridge ->
+              viewModel.startTerminal(cartridge)
+              currentTab = KerneliaTab.TERMINAL
+            },
+            onOpenFiles = { cartridge ->
+              viewModel.selectCartridge(cartridge.id)
+              currentTab = KerneliaTab.FILES
+            },
+            onCloneBase = { name -> viewModel.cloneBase(name) },
+            onResetClone = { viewModel.resetClone(it) },
+            onDeleteClone = { viewModel.deleteClone(it) },
+            modifier = Modifier.weight(1f),
+          )
+
+          KerneliaTab.TERMINAL -> TerminalScreen(
+            activeCartridge = uiState.activeCartridge,
+            terminalState = uiState.terminal,
+            onStartTerminal = { viewModel.startTerminal() },
+            onSendInput = { viewModel.sendInput(it) },
+            onToggleCtrl = { viewModel.toggleCtrl() },
+            onToggleAlt = { viewModel.toggleAlt() },
+            onResize = { cols, rows -> viewModel.resizeTerminal(cols, rows) },
+            onClear = { viewModel.clearTerminal() },
+            onOpenDiagnostics = { currentTab = KerneliaTab.DIAGNOSTICS },
+            modifier = Modifier.weight(1f),
+          )
+
+          KerneliaTab.FILES -> FilesScreen(
+            activeCartridge = uiState.activeCartridge,
+            filesState = uiState.files,
+            onNavigateDir = { viewModel.refreshFiles(it) },
+            onOpenEntry = { viewModel.openFile(it) },
+            onRunElf = { entry ->
+              viewModel.runElfEntry(entry)
+              currentTab = KerneliaTab.TERMINAL
+            },
+            onCloseFile = { viewModel.closeOpenFile() },
+            onSaveFile = { viewModel.saveOpenFile(it) },
+            onCreateEntry = { name, isDir -> viewModel.createEntry(name, isDir) },
+            onDeleteEntry = { viewModel.deleteFileEntry(it) },
+            modifier = Modifier.weight(1f),
+          )
+
+          KerneliaTab.DIAGNOSTICS -> DiagnosticsScreen(
+            report = uiState.diagnosticReport,
+            isProbing = uiState.isProbing,
+            onRunDiagnostics = { viewModel.runDiagnostics() },
+            modifier = Modifier.weight(1f),
+          )
+        }
+      }
+    }
+  }
+}

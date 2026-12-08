@@ -1,0 +1,25 @@
+kernelia:/data/data/com.aistudio.kernelia.
+krmxzt/files/kernelia/cartuchos/base-0.1.0
+/rootfs/root# apk update
+sh: apk: not found
+kernelia:/data/data/com.aistudio.kernelia.
+krmxzt/files/kernelia/cartuchos/base-0.1.0
+/rootfs/root# cat /etc/alpine-release && u
+name -a && id
+3.21.10
+Linux localhost 5.15.167-android13-8-gbfd2
+ab010d7b #1 SMP PREEMPT Sun Dec 01 08:10:0
+0 UTC 2024 aarch64 Linux
+uid=0(root) gid=0(root) groups=3003,9997,2
+0495,50495,99909997
+kernelia:/data/data/com.aistudio.kernelia.
+krmxzt/files/kernelia/cartuchos/base-0.1.0
+/rootfs/root# apk --version
+sh: apk: not found
+kernelia:/data/data/com.aistudio.kernelia.
+krmxzt/files/kernelia/cartuchos/base-0.1.0
+/rootfs/root# apk update
+sh: apk: not found
+kernelia:/data/data/com.aistudio.kernelia.
+krmxzt/files/kernelia/cartuchos/base-0.1.0
+/rootfs/root# 

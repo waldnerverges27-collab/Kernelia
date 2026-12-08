@@ -1,0 +1,577 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material3.LinearProgressIndicator
+import com.example.R
+import com.example.cartridge.AlpineInstallProgress
+import com.example.cartridge.CartridgeInfo
+
+@Composable
+fun CartridgesScreen(
+  cartridges: List<CartridgeInfo>,
+  activeCartridgeId: String,
+  isAlpineInstalled: Boolean,
+  alpineVersion: String?,
+  isInstallingAlpine: Boolean,
+  alpineInstallProgress: AlpineInstallProgress?,
+  alpineInstallError: String?,
+  onInstallAlpine: (String?) -> Unit,
+  onSelectCartridge: (CartridgeInfo) -> Unit,
+  onOpenTerminal: (CartridgeInfo) -> Unit,
+  onOpenFiles: (CartridgeInfo) -> Unit,
+  onCloneBase: (String) -> Unit,
+  onResetClone: (CartridgeInfo) -> Unit,
+  onDeleteClone: (CartridgeInfo) -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  var showCloneDialog by remember { mutableStateOf(false) }
+  var cloneName by remember { mutableStateOf("pruebas") }
+  var showCustomUrlDialog by remember { mutableStateOf(false) }
+  var customUrl by remember {
+    mutableStateOf("https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz")
+  }
+
+  Box(modifier = modifier.fillMaxSize()) {
+    LazyColumn(
+      modifier = Modifier.fillMaxSize().testTag("cartridges_list"),
+      contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
+      verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+      item {
+        HeroCartridgeBanner(
+          activeCartridge = cartridges.firstOrNull { it.id == activeCartridgeId },
+          totalCount = cartridges.size,
+        )
+      }
+
+      item {
+        AlpineRootfsCard(
+          isInstalled = isAlpineInstalled,
+          version = alpineVersion,
+          isInstalling = isInstallingAlpine,
+          progress = alpineInstallProgress,
+          errorMessage = alpineInstallError,
+          onInstallOfficial = { onInstallAlpine(null) },
+          onOpenCustomUrl = { showCustomUrlDialog = true },
+        )
+      }
+
+      item {
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Text(
+            text = "Cartuchos e instancias COW",
+            style = MaterialTheme.typography.titleLarge,
+            color = MaterialTheme.colorScheme.onBackground,
+          )
+          Text(
+            text = "${cartridges.size} activos",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+          )
+        }
+      }
+
+      items(cartridges, key = { it.id }) { item ->
+        CartridgeCard(
+          cartridge = item,
+          isActive = item.id == activeCartridgeId,
+          onSelect = { onSelectCartridge(item) },
+          onOpenTerminal = { onOpenTerminal(item) },
+          onOpenFiles = { onOpenFiles(item) },
+          onReset = { onResetClone(item) },
+          onDelete = { onDeleteClone(item) },
+        )
+      }
+    }
+
+    ExtendedFloatingActionButton(
+      onClick = { showCloneDialog = true },
+      icon = { Icon(Icons.Filled.Add, contentDescription = null) },
+      text = { Text(stringResource(R.string.action_clone)) },
+      containerColor = MaterialTheme.colorScheme.primary,
+      contentColor = MaterialTheme.colorScheme.onPrimary,
+      modifier = Modifier
+        .align(Alignment.BottomEnd)
+        .padding(16.dp)
+        .testTag("clone_cartridge_fab"),
+    )
+  }
+
+  if (showCloneDialog) {
+    AlertDialog(
+      onDismissRequest = { showCloneDialog = false },
+      title = { Text("Clonar cartucho base (COW)") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(
+            "Crea una instancia aislada al instante usando capas lower/upper y whiteouts .wh.* sin duplicar el rootfs base.",
+            style = MaterialTheme.typography.bodyMedium,
+          )
+          OutlinedTextField(
+            value = cloneName,
+            onValueChange = { cloneName = it },
+            label = { Text("Nombre de la instancia") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("clone_name_input"),
+          )
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            onCloneBase(cloneName)
+            showCloneDialog = false
+          },
+          modifier = Modifier.testTag("confirm_clone_button"),
+        ) {
+          Text("Crear clon")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showCloneDialog = false }) {
+          Text("Cancelar")
+        }
+      },
+    )
+  }
+
+  if (showCustomUrlDialog) {
+    AlertDialog(
+      onDismissRequest = { showCustomUrlDialog = false },
+      title = { Text("Instalar rootfs .tar.gz desde URL") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(
+            "Introduce un enlace directo a un minirootfs ARM64 (.tar.gz) compatible con Kernelia (por defecto Alpine 3.21 aarch64).",
+            style = MaterialTheme.typography.bodySmall,
+          )
+          OutlinedTextField(
+            value = customUrl,
+            onValueChange = { customUrl = it },
+            label = { Text("URL del archivo .tar.gz") },
+            singleLine = false,
+            modifier = Modifier.fillMaxWidth().testTag("custom_rootfs_url_input"),
+          )
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            onInstallAlpine(customUrl)
+            showCustomUrlDialog = false
+          },
+          modifier = Modifier.testTag("confirm_custom_rootfs_button"),
+        ) {
+          Text("Descargar e instalar")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showCustomUrlDialog = false }) {
+          Text("Cancelar")
+        }
+      },
+    )
+  }
+}
+
+@Composable
+private fun AlpineRootfsCard(
+  isInstalled: Boolean,
+  version: String?,
+  isInstalling: Boolean,
+  progress: AlpineInstallProgress?,
+  errorMessage: String?,
+  onInstallOfficial: () -> Unit,
+  onOpenCustomUrl: () -> Unit,
+) {
+  Card(
+    shape = RoundedCornerShape(16.dp),
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    modifier = Modifier.fillMaxWidth().testTag("alpine_rootfs_card"),
+  ) {
+    Column(
+      modifier = Modifier.padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          modifier = Modifier.weight(1f),
+        ) {
+          Icon(
+            imageVector = if (isInstalled) Icons.Filled.CheckCircle else Icons.Filled.CloudDownload,
+            contentDescription = null,
+            tint = if (isInstalled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary,
+          )
+          Column {
+            Text(
+              text = "Distribución Linux ARM64",
+              style = MaterialTheme.typography.titleMedium,
+              fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+              text = if (isInstalled) {
+                "Alpine ${version ?: "3.21"} instalado en base-0.1.0"
+              } else {
+                "Alpine Linux minirootfs (busybox + musl + apk)"
+              },
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+        Surface(
+          color = if (isInstalled) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,
+          shape = RoundedCornerShape(8.dp),
+        ) {
+          Text(
+            text = if (isInstalled) "LISTO" else "AARCH64",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (isInstalled) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSecondaryContainer,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+          )
+        }
+      }
+
+      if (isInstalling && progress != null) {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          val fraction = if (progress.totalBytes > 0L) {
+            (progress.bytesDownloaded.toFloat() / progress.totalBytes.toFloat()).coerceIn(0f, 1f)
+          } else {
+            null
+          }
+          if (fraction != null) {
+            LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+          } else {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+          }
+          Text(
+            text = if (progress.totalBytes > 0L) {
+              "${progress.detail} (${progress.bytesDownloaded / 1024} / ${progress.totalBytes / 1024} KB)"
+            } else {
+              progress.detail
+            },
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.secondary,
+          )
+        }
+      }
+
+      if (errorMessage != null) {
+        Text(
+          text = errorMessage,
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.error,
+        )
+      }
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Button(
+          onClick = onInstallOfficial,
+          enabled = !isInstalling,
+          modifier = Modifier.weight(1f).testTag("install_alpine_button"),
+        ) {
+          Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(Modifier.width(6.dp))
+          Text(if (isInstalled) "Actualizar Alpine" else "Instalar Alpine ARM64")
+        }
+        OutlinedButton(
+          onClick = onOpenCustomUrl,
+          enabled = !isInstalling,
+          modifier = Modifier.testTag("custom_rootfs_url_button"),
+        ) {
+          Text("URL")
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun HeroCartridgeBanner(
+  activeCartridge: CartridgeInfo?,
+  totalCount: Int,
+) {
+  Card(
+    shape = RoundedCornerShape(20.dp),
+    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+    modifier = Modifier.fillMaxWidth(),
+  ) {
+    Box(modifier = Modifier.fillMaxWidth().height(168.dp)) {
+      Image(
+        painter = painterResource(id = R.drawable.img_kernelia_banner_1796749451648),
+        contentDescription = stringResource(R.string.banner_desc),
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(20.dp)),
+      )
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .background(
+            Brush.verticalGradient(
+              colors = listOf(
+                Color(0x660B1018),
+                Color(0xEE0B1018),
+              )
+            )
+          )
+      )
+      Column(
+        modifier = Modifier.fillMaxSize().padding(18.dp),
+        verticalArrangement = Arrangement.SpaceBetween,
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Surface(
+            color = MaterialTheme.colorScheme.primaryContainer,
+            shape = RoundedCornerShape(999.dp),
+          ) {
+            Text(
+              text = "MOTOR CERO CAPAS · KFS",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onPrimaryContainer,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+          }
+          Text(
+            text = "$totalCount cartuchos",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.secondary,
+          )
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+          Text(
+            text = "Kernelia Linux Nativo",
+            style = MaterialTheme.typography.headlineMedium,
+            color = Color.White,
+          )
+          Text(
+            text = activeCartridge?.let {
+              "Cartucho activo: ${it.name} (${it.mode})"
+            } ?: "Sin cartucho seleccionado",
+            style = MaterialTheme.typography.bodyMedium,
+            color = Color(0xFFCBD5E1),
+          )
+        }
+      }
+    }
+  }
+}
+
+@Composable
+private fun CartridgeCard(
+  cartridge: CartridgeInfo,
+  isActive: Boolean,
+  onSelect: () -> Unit,
+  onOpenTerminal: () -> Unit,
+  onOpenFiles: () -> Unit,
+  onReset: () -> Unit,
+  onDelete: () -> Unit,
+) {
+  Card(
+    onClick = onSelect,
+    shape = RoundedCornerShape(16.dp),
+    colors = CardDefaults.cardColors(
+      containerColor = if (isActive) {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+      } else {
+        MaterialTheme.colorScheme.surfaceContainer
+      }
+    ),
+    border = BorderStroke(
+      width = if (isActive) 1.5.dp else 1.dp,
+      color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+    ),
+    modifier = Modifier.fillMaxWidth().testTag("cartridge_card_${cartridge.id}"),
+  ) {
+    Column(
+      modifier = Modifier.padding(16.dp),
+      verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+          modifier = Modifier.weight(1f),
+        ) {
+          Icon(
+            imageVector = Icons.Filled.Layers,
+            contentDescription = null,
+            tint = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary,
+          )
+          Column {
+            Text(
+              text = cartridge.name,
+              style = MaterialTheme.typography.titleMedium,
+              fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+              text = "${cartridge.id} · ${cartridge.mode}",
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+        }
+        Surface(
+          color = if (cartridge.isBase) {
+            MaterialTheme.colorScheme.secondaryContainer
+          } else {
+            MaterialTheme.colorScheme.primaryContainer
+          },
+          shape = RoundedCornerShape(8.dp),
+        ) {
+          Text(
+            text = if (cartridge.isBase) "BASE" else "CLON COW",
+            style = MaterialTheme.typography.labelSmall,
+            color = if (cartridge.isBase) {
+              MaterialTheme.colorScheme.onSecondaryContainer
+            } else {
+              MaterialTheme.colorScheme.onPrimaryContainer
+            },
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+          )
+        }
+      }
+
+      if (!cartridge.isBase) {
+        Text(
+          text = "Capa upper: ${cartridge.upperChangesCount} archivos modificados · ${cartridge.whiteoutsCount} whiteouts (.wh.*)",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      } else {
+        Text(
+          text = "Raíz compartida de solo lectura para clones instantáneos (rootfs base-0.1.0).",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+
+      Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Button(
+          onClick = onOpenTerminal,
+          modifier = Modifier.weight(1f).testTag("open_terminal_${cartridge.id}"),
+        ) {
+          Icon(Icons.Filled.Terminal, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(Modifier.width(6.dp))
+          Text("Terminal")
+        }
+
+        FilledTonalButton(
+          onClick = onOpenFiles,
+          modifier = Modifier.weight(1f).testTag("open_files_${cartridge.id}"),
+        ) {
+          Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+          Spacer(Modifier.width(6.dp))
+          Text("Archivos")
+        }
+
+        if (!cartridge.isBase) {
+          IconButton(
+            onClick = onReset,
+            modifier = Modifier.testTag("reset_clone_${cartridge.id}"),
+          ) {
+            Icon(
+              Icons.Filled.Refresh,
+              contentDescription = "Reiniciar capa upper",
+              tint = MaterialTheme.colorScheme.tertiary,
+            )
+          }
+          IconButton(
+            onClick = onDelete,
+            modifier = Modifier.testTag("delete_clone_${cartridge.id}"),
+          ) {
+            Icon(
+              Icons.Filled.DeleteOutline,
+              contentDescription = "Eliminar clon",
+              tint = MaterialTheme.colorScheme.error,
+            )
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "Kernelia",
+  "description": "Sistema Linux nativo por cartuchos COW con terminal VT100 y motor de diagnóstico PTY/SELinux para Android.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
