@@ -68,6 +68,40 @@ class KerneliaCoreTest {
   }
 
   @Test
+  fun cartridgeCow_opaqueDirAndUpperRevert_isolatesCleanly() {
+    val tempRoot = Files.createTempDirectory("kernelia_opq_test").toFile()
+    try {
+      val repo = CartridgeRepository(baseDir = tempRoot)
+      repo.ensureBaseAssembled()
+      val clone = repo.cloneBase("opq-clon")
+
+      // Deleting /etc (present in lower) then recreating /etc should mark it opaque (.wh..wh..opq)
+      // so old lower files like /etc/hostname stay hidden, while newly created /etc/newfile appears as UPPER.
+      repo.deleteEntry(clone, "/etc")
+      repo.createDirectory(clone, "/etc")
+      repo.writeFile(clone, "/etc/newfile", "hola\n")
+
+      val hiddenHostname = repo.readMergedFile(clone, "/etc/hostname")
+      assertTrue(hiddenHostname is VirtualReadResult.BinaryOrError)
+      assertTrue(File(clone.upperPath!!, "etc/${CartridgeRepository.OPAQUE_MARKER}").exists())
+
+      val listed = repo.listMergedDir(clone, "/etc")
+      assertEquals(listOf("newfile"), listed.map { it.name })
+      assertEquals(CowLayerOrigin.UPPER, listed.first().origin)
+
+      // Upper changes list should exclude .wh..wh..opq metadata and let us revert /etc/newfile cleanly
+      val changes = repo.listUpperChanges(clone)
+      assertTrue(changes.any { it.virtualPath == "/etc/newfile" && !it.isWhiteout && !it.shadowsLower })
+      assertFalse(changes.any { it.virtualPath.contains(CartridgeRepository.OPAQUE_MARKER) })
+
+      repo.revertUpperEntry(clone, "/etc/newfile")
+      assertTrue(repo.readMergedFile(clone, "/etc/newfile") is VirtualReadResult.BinaryOrError)
+    } finally {
+      tempRoot.deleteRecursively()
+    }
+  }
+
+  @Test
   fun busyboxMigration_preservesRegularFileAsAnteriorBackup() {
     val tempRoot = Files.createTempDirectory("kernelia_bb_test").toFile()
     val fakeNativeDir = Files.createTempDirectory("kernelia_nat_test").toFile()
@@ -170,6 +204,100 @@ class KerneliaCoreTest {
     vt.feedText("/ # ls /\r\nbin   etc   usr\r\n")
     val plain = vt.snapshot().toPlainText()
     assertEquals("/ # ls /\nbin   etc   usr", plain)
+  }
+
+  @Test
+  fun vt100Emulator_supportsAltScreenAndStableScrollbackRevision() {
+    val vt = Vt100Emulator(initialCols = 20, initialRows = 4)
+    vt.feedText("line1\r\nline2\r\nline3\r\nline4\r\n")
+    val snapBeforeTyping = vt.snapshot()
+    assertEquals(1, snapBeforeTyping.scrollbackCount)
+    val sbRevBefore = snapBeforeTyping.scrollbackRevision
+
+    // Typing on current line should NOT increment scrollbackRevision
+    vt.feedText("ls -la")
+    val snapWhileTyping = vt.snapshot()
+    assertEquals(sbRevBefore, snapWhileTyping.scrollbackRevision)
+
+    // Enter alternate screen (?1049h) as nano/top do
+    vt.feedText("\u001b[?1049h\u001b[2J\u001b[1;1HNANO_TUI")
+    val altSnap = vt.snapshot()
+    assertTrue(altSnap.isAltScreen)
+    assertEquals(0, altSnap.scrollbackCount)
+    assertEquals("NANO_TUI", altSnap.toPlainText())
+
+    // Exit alternate screen (?1049l) restores original prompt and scrollback
+    vt.feedText("\u001b[?1049l")
+    val restored = vt.snapshot()
+    assertFalse(restored.isAltScreen)
+    assertEquals(1, restored.scrollbackCount)
+    assertTrue(restored.toPlainText().contains("ls -la"))
+  }
+
+  @Test
+  fun alpinePackageParser_tracksBaseAndClonePackages() {
+    val tempRoot = Files.createTempDirectory("kernelia_pkg_test").toFile()
+    try {
+      val repo = CartridgeRepository(baseDir = tempRoot)
+      repo.ensureBaseAssembled()
+      val baseDb = """
+        P:busybox
+        V:1.37.0-r12
+        T:Size optimized toolbox of many common UNIX utilities
+        I:942080
+
+      """.trimIndent() + "\n"
+      repo.writeFile(repo.listCartridges().first(), "/lib/apk/db/installed", baseDb)
+
+      val clone = repo.cloneBase("pkg-clon")
+      val cloneDb = baseDb + """
+        P:nano
+        V:8.2-r0
+        T:Enhanced clone of the Pico text editor
+        I:286720
+
+      """.trimIndent() + "\n"
+      repo.writeFile(clone, "/lib/apk/db/installed", cloneDb)
+
+      val clonePkgs = repo.listInstalledPackages(clone)
+      assertEquals(2, clonePkgs.size)
+      val nano = clonePkgs.first { it.name == "nano" }
+      val busybox = clonePkgs.first { it.name == "busybox" }
+      assertTrue(nano.addedInClone)
+      assertFalse(busybox.addedInClone)
+      assertEquals("8.2-r0", nano.version)
+    } finally {
+      tempRoot.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun alpinePackageParser_togglesCommunityRepoIsolatedInClone() {
+    val tempRoot = Files.createTempDirectory("kernelia_repo_test").toFile()
+    try {
+      val repo = CartridgeRepository(baseDir = tempRoot)
+      val base = repo.ensureBaseAssembled()
+      val initialRepos = """
+        https://dl-cdn.alpinelinux.org/alpine/v3.21/main
+        #https://dl-cdn.alpinelinux.org/alpine/v3.21/community
+      """.trimIndent() + "\n"
+      repo.saveApkRepositories(base, initialRepos)
+      assertFalse(com.example.cartridge.AlpinePackageParser.isCommunityRepoEnabled(repo.readApkRepositories(base)))
+
+      val clone = repo.cloneBase("repo-clon")
+      val enabled = com.example.cartridge.AlpinePackageParser.toggleCommunityRepo(
+        repo.readApkRepositories(clone),
+        enable = true,
+      )
+      repo.saveApkRepositories(clone, enabled)
+      assertTrue(com.example.cartridge.AlpinePackageParser.isCommunityRepoEnabled(repo.readApkRepositories(clone)))
+      assertFalse(com.example.cartridge.AlpinePackageParser.isCommunityRepoEnabled(repo.readApkRepositories(base)))
+
+      val disabled = com.example.cartridge.AlpinePackageParser.toggleCommunityRepo(enabled, enable = false)
+      assertFalse(com.example.cartridge.AlpinePackageParser.isCommunityRepoEnabled(disabled))
+    } finally {
+      tempRoot.deleteRecursively()
+    }
   }
 
   @Test
@@ -294,6 +422,43 @@ class KerneliaCoreTest {
     } finally {
       tempRoot.deleteRecursively()
     }
+  }
+
+  @Test
+  fun cartridgeBase_preparesApkDirsAndPreservesResolvConfOnExtract() {
+    val tempRoot = Files.createTempDirectory("kernelia_apk_prep_test").toFile()
+    try {
+      val repo = CartridgeRepository(baseDir = tempRoot)
+      repo.ensureBaseAssembled()
+      val baseRootfs = repo.baseRootfsDir()
+      assertTrue(File(baseRootfs, "etc/apk").isDirectory)
+      assertTrue(File(baseRootfs, "var/cache/apk").isDirectory)
+      assertTrue(File(baseRootfs, "etc/resolv.conf").readText().contains("8.8.8.8"))
+
+      val tarGzBytes = buildMinimalTestTarGzWithResolv()
+      AlpineRootfsInstaller.extractTarGz(
+        inputStream = ByteArrayInputStream(tarGzBytes),
+        destRoot = baseRootfs,
+        preserveExisting = setOf("etc/resolv.conf", "etc/hosts"),
+      )
+      assertTrue(File(baseRootfs, "etc/resolv.conf").readText().contains("8.8.8.8"))
+      assertTrue(File(baseRootfs, "etc/hosts").readText().contains("kernelia"))
+    } finally {
+      tempRoot.deleteRecursively()
+    }
+  }
+
+  private fun buildMinimalTestTarGzWithResolv(): ByteArray {
+    val tarOut = ByteArrayOutputStream()
+    val content = "# empty\n".toByteArray()
+    tarOut.write(createTarHeader(name = "etc/resolv.conf", mode = 420, size = content.size.toLong(), typeFlag = '0'))
+    tarOut.write(content)
+    val pad = (512 - (content.size % 512)) % 512
+    if (pad > 0) tarOut.write(ByteArray(pad))
+    tarOut.write(ByteArray(1024))
+    val gzOut = ByteArrayOutputStream()
+    GZIPOutputStream(gzOut).use { it.write(tarOut.toByteArray()) }
+    return gzOut.toByteArray()
   }
 
   private fun buildMinimalTestTarGz(): ByteArray {

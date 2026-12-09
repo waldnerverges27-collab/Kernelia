@@ -7,7 +7,7 @@
 #ifdef __aarch64__
 
 #define KEXEC_TRACE_RING_CAP 24
-#define KEXEC_MAX_TRACED_PROCS 64
+#define KEXEC_MAX_TRACED_PROCS 256
 #define KEXEC_MAX_DIR_CACHE 32
 
 typedef struct {
@@ -37,6 +37,7 @@ typedef struct {
 
 typedef struct {
   pid_t pid;
+  pid_t tgid;
   int active;
   int in_syscall;
   int in_guest;
@@ -47,10 +48,13 @@ typedef struct {
   unsigned long long active_syscall_nr;
   unsigned long long getcwd_buf;
   unsigned long long getcwd_size;
+  unsigned long long stat_buf;
+  unsigned long long uid_ptrs[3];
   int seq;
   int cur_idx;
   char virtual_exe[512];
   char pending_virtual_exe[512];
+  char pending_opaque_dir[512];
   SyscallTraceEntry ring[KEXEC_TRACE_RING_CAP];
   MergedDirCache dir_cache[KEXEC_MAX_DIR_CACHE];
 } TracedProc;
@@ -76,6 +80,8 @@ typedef struct {
   gid_t host_gid;
 } KexecSupervisorConfig;
 
+int kexec_resolve_cow_host_path(const char *lower, const char *upper, const char *root,
+                                const char *virtual_path, char *out_phys, size_t out_sz);
 int kexec_run_ptrace_supervisor(pid_t main_child, const KexecSupervisorConfig *cfg);
 
 #endif // __aarch64__

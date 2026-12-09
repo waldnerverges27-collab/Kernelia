@@ -57,6 +57,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material3.LinearProgressIndicator
 import com.example.R
 import com.example.cartridge.AlpineInstallProgress
@@ -75,6 +76,8 @@ fun CartridgesScreen(
   onSelectCartridge: (CartridgeInfo) -> Unit,
   onOpenTerminal: (CartridgeInfo) -> Unit,
   onOpenFiles: (CartridgeInfo) -> Unit,
+  onOpenPackages: (CartridgeInfo) -> Unit,
+  onInspectCowChanges: (CartridgeInfo) -> Unit,
   onCloneBase: (String) -> Unit,
   onResetClone: (CartridgeInfo) -> Unit,
   onDeleteClone: (CartridgeInfo) -> Unit,
@@ -138,6 +141,8 @@ fun CartridgesScreen(
           onSelect = { onSelectCartridge(item) },
           onOpenTerminal = { onOpenTerminal(item) },
           onOpenFiles = { onOpenFiles(item) },
+          onOpenPackages = { onOpenPackages(item) },
+          onInspectCowChanges = { onInspectCowChanges(item) },
           onReset = { onResetClone(item) },
           onDelete = { onDeleteClone(item) },
         )
@@ -440,6 +445,8 @@ private fun CartridgeCard(
   onSelect: () -> Unit,
   onOpenTerminal: () -> Unit,
   onOpenFiles: () -> Unit,
+  onOpenPackages: () -> Unit,
+  onInspectCowChanges: () -> Unit,
   onReset: () -> Unit,
   onDelete: () -> Unit,
 ) {
@@ -513,11 +520,24 @@ private fun CartridgeCard(
       }
 
       if (!cartridge.isBase) {
-        Text(
-          text = "Capa upper: ${cartridge.upperChangesCount} archivos modificados · ${cartridge.whiteoutsCount} whiteouts (.wh.*)",
-          style = MaterialTheme.typography.bodySmall,
-          color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Text(
+            text = "Capa upper: ${cartridge.upperChangesCount} cambios · ${cartridge.whiteoutsCount} .wh.*",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f),
+          )
+          TextButton(
+            onClick = onInspectCowChanges,
+            modifier = Modifier.testTag("inspect_cow_${cartridge.id}"),
+          ) {
+            Text("Ver cambios COW", style = MaterialTheme.typography.labelMedium)
+          }
+        }
       } else {
         Text(
           text = "Raíz compartida de solo lectura para clones instantáneos (rootfs base-0.1.0).",
@@ -547,6 +567,17 @@ private fun CartridgeCard(
           Icon(Icons.Filled.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
           Spacer(Modifier.width(6.dp))
           Text("Archivos")
+        }
+
+        IconButton(
+          onClick = onOpenPackages,
+          modifier = Modifier.testTag("open_packages_${cartridge.id}"),
+        ) {
+          Icon(
+            Icons.Filled.Inventory2,
+            contentDescription = "Paquetes apk de ${cartridge.name}",
+            tint = MaterialTheme.colorScheme.secondary,
+          )
         }
 
         if (!cartridge.isBase) {

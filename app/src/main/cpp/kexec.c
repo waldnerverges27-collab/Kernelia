@@ -237,12 +237,13 @@ static int pread_all(int fd, void *buf, size_t count, off_t offset) {
   return 0;
 }
 
-static int resolve_cartridge_path(const char *virtual_path, char *out, size_t out_sz) {
+static int resolve_cartridge_path_cfg(const char *virtual_path, const char *upper,
+                                      const char *lower, const char *root,
+                                      char *out, size_t out_sz) {
   if (!virtual_path || virtual_path[0] == '\0') return -1;
-  const char *upper = getenv("KERNELIA_UPPER");
-  const char *lower = getenv("KERNELIA_LOWER");
-  const char *root = getenv("KERNELIA_ROOT");
-
+  if (kexec_resolve_cow_host_path(lower, upper, root, virtual_path, out, out_sz) == 0) {
+    return 0;
+  }
   const char *rel = virtual_path[0] == '/' ? virtual_path + 1 : virtual_path;
   if (upper && upper[0] != '\0') {
     snprintf(out, out_sz, "%s/%s", upper, rel);
@@ -460,10 +461,8 @@ static int load_elf64(const char *path, LoadedElf *out, int is_interp) {
   return 0;
 }
 
-static void build_cartridge_ld_library_path(char *out, size_t out_sz) {
-  const char *upper = getenv("KERNELIA_UPPER");
-  const char *lower = getenv("KERNELIA_LOWER");
-  const char *root = getenv("KERNELIA_ROOT");
+static void build_cartridge_ld_library_path_cfg(const char *upper, const char *lower,
+                                                const char *root, char *out, size_t out_sz) {
   out[0] = '\0';
 
   if (upper && upper[0] != '\0') {
@@ -494,6 +493,10 @@ int main(int argc, char **argv, char **envp) {
 
   const char *target_path = NULL;
   const char *explicit_vpath = NULL;
+  const char *cli_lower = NULL;
+  const char *cli_upper = NULL;
+  const char *cli_root = NULL;
+  const char *cli_fake_root = NULL;
   int guest_arg_start = 1;
 
   if (strcmp(argv[1], "--kexec-bin") == 0) {
@@ -504,6 +507,18 @@ int main(int argc, char **argv, char **envp) {
         i += 2;
       } else if (strcmp(argv[i], "--kexec-vpath") == 0 && i + 1 < argc) {
         explicit_vpath = argv[i + 1];
+        i += 2;
+      } else if (strcmp(argv[i], "--kexec-lower") == 0 && i + 1 < argc) {
+        cli_lower = argv[i + 1];
+        i += 2;
+      } else if (strcmp(argv[i], "--kexec-upper") == 0 && i + 1 < argc) {
+        cli_upper = argv[i + 1];
+        i += 2;
+      } else if (strcmp(argv[i], "--kexec-root") == 0 && i + 1 < argc) {
+        cli_root = argv[i + 1];
+        i += 2;
+      } else if (strcmp(argv[i], "--kexec-fake-root") == 0 && i + 1 < argc) {
+        cli_fake_root = argv[i + 1];
         i += 2;
       } else if (strcmp(argv[i], "--") == 0) {
         guest_arg_start = i + 1;
@@ -525,8 +540,14 @@ int main(int argc, char **argv, char **envp) {
 
   int trace = (getenv("KERNELIA_KEXEC_TRACE") != NULL);
   int disable_ptrace = (getenv("KERNELIA_NO_PTRACE") != NULL);
-  const char *fake_root_env = getenv("KERNELIA_FAKE_ROOT");
+  const char *fake_root_env = cli_fake_root ? cli_fake_root : getenv("KERNELIA_FAKE_ROOT");
   int fake_root = (fake_root_env != NULL && strcmp(fake_root_env, "1") == 0);
+
+  const char *env_lower = cli_lower ? cli_lower : getenv("KERNELIA_LOWER");
+  const char *env_upper = cli_upper ? cli_upper : getenv("KERNELIA_UPPER");
+  const char *env_root = cli_root ? cli_root : getenv("KERNELIA_ROOT");
+  int has_vfs = ((env_lower && env_lower[0]) || (env_upper && env_upper[0]) ||
+                 (env_root && env_root[0]));
 
   LoadedElf main_elf;
   if (load_elf64(target_path, &main_elf, 0) != 0) {
@@ -541,7 +562,8 @@ int main(int argc, char **argv, char **envp) {
 
   if (main_elf.has_interp) {
     char resolved_interp[512];
-    if (resolve_cartridge_path(main_elf.interp, resolved_interp, sizeof(resolved_interp)) != 0) {
+    if (resolve_cartridge_path_cfg(main_elf.interp, env_upper, env_lower, env_root,
+                                   resolved_interp, sizeof(resolved_interp)) != 0) {
       fprintf(stderr, "kexec: intérprete %s no encontrado en cartucho ni en host\n", main_elf.interp);
       return 127;
     }
@@ -582,17 +604,12 @@ int main(int argc, char **argv, char **envp) {
   char *execfn_ptr = (char *)sp;
   memcpy(execfn_ptr, virtual_exe, execfn_len);
 
-  const char *env_lower = getenv("KERNELIA_LOWER");
-  const char *env_upper = getenv("KERNELIA_UPPER");
-  const char *env_root = getenv("KERNELIA_ROOT");
-  int has_vfs = ((env_lower && env_lower[0]) || (env_upper && env_upper[0]) ||
-                 (env_root && env_root[0]));
-
   char ld_path_val[1024];
   if (has_vfs && !disable_ptrace) {
     snprintf(ld_path_val, sizeof(ld_path_val), "/lib:/usr/lib:/usr/local/lib");
   } else {
-    build_cartridge_ld_library_path(ld_path_val, sizeof(ld_path_val));
+    build_cartridge_ld_library_path_cfg(env_upper, env_lower, env_root,
+                                        ld_path_val, sizeof(ld_path_val));
   }
   char *injected_ld = NULL;
   int has_ld_path = (getenv("LD_LIBRARY_PATH") != NULL);

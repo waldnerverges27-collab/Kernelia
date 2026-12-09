@@ -148,6 +148,7 @@ data class DeviceDiagnosticReport(
   val nativeBinRoundtripResult: String = "No ejecutado",
   val userlandElfRoundtripResult: String = "No ejecutado",
   val alpineBusyboxPtInterpResult: String = "Alpine no instalado",
+  val alpineCowAndApkProbeResult: String = "Alpine no instalado",
 ) {
   fun toCopyableText(): String = buildString {
     appendLine("=== KERNELIA DIAGNOSTIC REPORT ===")
@@ -164,6 +165,7 @@ data class DeviceDiagnosticReport(
     appendLine("Prueba PTY binaries/propio (libkprobe_exec.so): $nativeBinRoundtripResult")
     appendLine("Prueba Userland ELF (libkexec.so -> filesDir): $userlandElfRoundtripResult")
     appendLine("Prueba Alpine BusyBox (PT_INTERP ld-musl): $alpineBusyboxPtInterpResult")
+    appendLine("Prueba COW + .wh.* + apk (Fase 6): $alpineCowAndApkProbeResult")
     if (memExecProbes.isNotEmpty()) {
       appendLine()
       appendLine("--- Pruebas de ejecución en memoria (Userland ELF / PROT_EXEC) ---")

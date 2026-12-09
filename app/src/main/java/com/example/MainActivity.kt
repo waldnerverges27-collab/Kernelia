@@ -8,7 +8,10 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.calculateEndPadding
+import androidx.compose.foundation.layout.calculateStartPadding
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
@@ -35,14 +38,18 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.screens.CartridgesScreen
+import com.example.ui.screens.CowChangesDialog
 import com.example.ui.screens.DiagnosticsScreen
 import com.example.ui.screens.FilesScreen
+import com.example.ui.screens.PackagesDialog
 import com.example.ui.screens.TerminalScreen
 import com.example.ui.theme.KerneliaTheme
 
@@ -109,10 +116,20 @@ fun KerneliaApp(
         }
       },
     ) { innerPadding ->
+      val density = LocalDensity.current
+      val layoutDirection = LocalLayoutDirection.current
+      val imeBottomDp = with(density) { WindowInsets.ime.getBottom(density).toDp() }
+      val effectiveBottom = maxOf(innerPadding.calculateBottomPadding(), imeBottomDp)
+
       Row(
         modifier = Modifier
           .fillMaxSize()
-          .padding(innerPadding),
+          .padding(
+            start = innerPadding.calculateStartPadding(layoutDirection),
+            top = innerPadding.calculateTopPadding(),
+            end = innerPadding.calculateEndPadding(layoutDirection),
+            bottom = effectiveBottom,
+          ),
       ) {
         if (useRail) {
           NavigationRail {
@@ -153,6 +170,8 @@ fun KerneliaApp(
               viewModel.selectCartridge(cartridge.id)
               currentTab = KerneliaTab.FILES
             },
+            onOpenPackages = { cartridge -> viewModel.openPackages(cartridge) },
+            onInspectCowChanges = { cartridge -> viewModel.openCowChanges(cartridge) },
             onCloneBase = { name -> viewModel.cloneBase(name) },
             onResetClone = { viewModel.resetClone(it) },
             onDeleteClone = { viewModel.deleteClone(it) },
@@ -168,6 +187,7 @@ fun KerneliaApp(
             onToggleAlt = { viewModel.toggleAlt() },
             onResize = { cols, rows -> viewModel.resizeTerminal(cols, rows) },
             onClear = { viewModel.clearTerminal() },
+            onOpenPackages = { viewModel.openPackages() },
             onOpenDiagnostics = { currentTab = KerneliaTab.DIAGNOSTICS },
             modifier = Modifier.weight(1f),
           )
@@ -195,6 +215,54 @@ fun KerneliaApp(
             modifier = Modifier.weight(1f),
           )
         }
+      }
+
+      if (uiState.packages.isOpen) {
+        PackagesDialog(
+          state = uiState.packages,
+          onDismiss = { viewModel.closePackages() },
+          onRefresh = { viewModel.refreshPackages() },
+          onRunApkUpdate = {
+            val target = uiState.packages.cartridge
+            viewModel.closePackages()
+            currentTab = KerneliaTab.TERMINAL
+            viewModel.runCommandInTerminal(target, "apk update")
+          },
+          onRunApkUpgrade = {
+            val target = uiState.packages.cartridge
+            viewModel.closePackages()
+            currentTab = KerneliaTab.TERMINAL
+            viewModel.runCommandInTerminal(target, "apk upgrade")
+          },
+          onToggleCommunityRepo = { enable -> viewModel.toggleCommunityRepo(enable) },
+          onInstallPackage = { rawPkg ->
+            val safe = viewModel.sanitizeApkPackageTokens(rawPkg)
+            if (safe.isNotEmpty()) {
+              val target = uiState.packages.cartridge
+              viewModel.closePackages()
+              currentTab = KerneliaTab.TERMINAL
+              viewModel.runCommandInTerminal(target, "apk add $safe")
+            }
+          },
+          onRemovePackage = { rawPkg ->
+            val safe = viewModel.sanitizeApkPackageTokens(rawPkg)
+            if (safe.isNotEmpty()) {
+              val target = uiState.packages.cartridge
+              viewModel.closePackages()
+              currentTab = KerneliaTab.TERMINAL
+              viewModel.runCommandInTerminal(target, "apk del $safe")
+            }
+          },
+        )
+      }
+
+      if (uiState.cowChanges.isOpen) {
+        CowChangesDialog(
+          state = uiState.cowChanges,
+          onDismiss = { viewModel.closeCowChanges() },
+          onRevertEntry = { entry -> viewModel.revertCowEntry(entry) },
+          onResetAll = { cartridge -> viewModel.resetClone(cartridge) },
+        )
       }
     }
   }

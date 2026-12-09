@@ -38,3 +38,11 @@ sealed interface VirtualReadResult {
 
   data class BinaryOrError(val message: String) : VirtualReadResult
 }
+
+data class CowChangeEntry(
+  val virtualPath: String,
+  val isWhiteout: Boolean,
+  val isDirectory: Boolean,
+  val sizeBytes: Long,
+  val shadowsLower: Boolean,
+)

@@ -19,7 +19,8 @@ class CartridgeRepository(
 
   fun ensureBaseAssembled(): CartridgeInfo {
     listOf(
-      "bin", "dev", "etc", "home", "proc", "root", "tmp", "usr/bin", "var/log"
+      "bin", "dev", "etc", "etc/apk", "home", "proc", "root", "run",
+      "tmp", "usr/bin", "var/cache/apk", "var/log", "var/tmp"
     ).forEach { rel ->
       File(baseRootfs, rel).mkdirs()
     }
@@ -120,6 +121,7 @@ class CartridgeRepository(
     if (upperRoot != null && isWhiteouted(upperRoot, cleanRel)) return null
     val upperFile = upperRoot?.let { File(it, cleanRel) }
     if (upperFile != null && upperFile.exists()) return upperFile
+    if (upperRoot != null && isLowerBlockedByOpaque(upperRoot, cleanRel)) return null
     val lowerFile = File(cartridge.lowerPath, cleanRel)
     return if (lowerFile.exists()) lowerFile else null
   }
@@ -276,15 +278,22 @@ class CartridgeRepository(
 
     val whiteouts = mutableSetOf<String>()
     val entriesMap = linkedMapOf<String, VirtualFileEntry>()
+    val upperRootFile = cartridge.upperPath?.let { File(it) }
+    val dirOpaqueBlocked = upperRootFile != null && (
+      (upperDir != null && File(upperDir, OPAQUE_MARKER).exists()) ||
+        isLowerBlockedByOpaque(upperRootFile, cleanRel)
+      )
 
     // 1. Inspect upper layer first (files + whiteouts .wh.<name>)
     if (upperDir != null && upperDir.exists() && upperDir.isDirectory) {
       upperDir.listFiles()?.forEach { f ->
-        if (f.name.startsWith(WHITEOUT_PREFIX)) {
+        if (f.name == OPAQUE_MARKER) {
+          // Directory opacity marker is internal metadata
+        } else if (f.name.startsWith(WHITEOUT_PREFIX)) {
           whiteouts.add(f.name.removePrefix(WHITEOUT_PREFIX))
         } else {
           val vPath = joinVirtualPath(cleanRel, f.name)
-          val existsInLower = File(lowerDir, f.name).exists()
+          val existsInLower = !dirOpaqueBlocked && File(lowerDir, f.name).exists()
           entriesMap[f.name] = VirtualFileEntry(
             name = f.name,
             virtualPath = vPath,
@@ -297,8 +306,8 @@ class CartridgeRepository(
       }
     }
 
-    // 2. Inspect lower layer for entries not shadowed by upper or whiteout
-    if (lowerDir.exists() && lowerDir.isDirectory) {
+    // 2. Inspect lower layer for entries not shadowed by upper, whiteout, or opaque parent
+    if (!dirOpaqueBlocked && lowerDir.exists() && lowerDir.isDirectory) {
       lowerDir.listFiles()?.forEach { f ->
         if (f.name !in whiteouts && f.name !in entriesMap) {
           val vPath = joinVirtualPath(cleanRel, f.name)
@@ -323,19 +332,21 @@ class CartridgeRepository(
     val cleanRel = normalizeVirtualPath(virtualPath)
     if (cleanRel.isEmpty()) return VirtualReadResult.BinaryOrError("Ruta inválida")
 
-    val upperFile = cartridge.upperPath?.let { File(it, cleanRel) }
+    val upperRoot = cartridge.upperPath?.let { File(it) }
+    val upperFile = upperRoot?.let { File(it, cleanRel) }
     val lowerFile = File(cartridge.lowerPath, cleanRel)
 
-    if (upperFile != null && isWhiteouted(File(cartridge.upperPath), cleanRel)) {
+    if (upperRoot != null && isWhiteouted(upperRoot, cleanRel)) {
       return VirtualReadResult.BinaryOrError("El archivo fue eliminado en la capa COW (whiteout).")
     }
+    val opaqueBlocked = upperRoot != null && isLowerBlockedByOpaque(upperRoot, cleanRel)
 
     val (targetFile, origin) = when {
       upperFile != null && upperFile.exists() -> {
-        val org = if (lowerFile.exists()) CowLayerOrigin.COPY_UP else CowLayerOrigin.UPPER
+        val org = if (!opaqueBlocked && lowerFile.exists()) CowLayerOrigin.COPY_UP else CowLayerOrigin.UPPER
         upperFile to org
       }
-      lowerFile.exists() -> lowerFile to CowLayerOrigin.LOWER
+      !opaqueBlocked && lowerFile.exists() -> lowerFile to CowLayerOrigin.LOWER
       else -> return VirtualReadResult.BinaryOrError("Archivo no encontrado: /$cleanRel")
     }
 
@@ -354,6 +365,40 @@ class CartridgeRepository(
     } catch (e: Exception) {
       VirtualReadResult.BinaryOrError("No se pudo leer como UTF-8: ${e.message}")
     }
+  }
+
+  fun listInstalledPackages(cartridge: CartridgeInfo): List<InstalledApkPackage> {
+    val mergedDbFile = resolvePhysicalFile(cartridge, "/lib/apk/db/installed")
+      ?.takeIf { it.isFile }
+      ?: return emptyList()
+    val mergedText = runCatching { mergedDbFile.readText() }.getOrNull().orEmpty()
+    val baseNames = if (!cartridge.isBase) {
+      val baseDb = File(cartridge.lowerPath, "lib/apk/db/installed")
+      if (baseDb.isFile) {
+        AlpinePackageParser.parseInstalledDb(runCatching { baseDb.readText() }.getOrNull().orEmpty())
+          .mapTo(hashSetOf()) { it.name }
+      } else {
+        emptySet()
+      }
+    } else {
+      emptySet()
+    }
+    return AlpinePackageParser.parseInstalledDb(
+      dbText = mergedText,
+      basePackageNames = baseNames,
+      isClone = !cartridge.isBase,
+    )
+  }
+
+  fun readApkRepositories(cartridge: CartridgeInfo): String {
+    val repoFile = resolvePhysicalFile(cartridge, "/etc/apk/repositories")
+      ?.takeIf { it.isFile }
+      ?: return ""
+    return runCatching { repoFile.readText() }.getOrDefault("")
+  }
+
+  fun saveApkRepositories(cartridge: CartridgeInfo, content: String) {
+    writeFile(cartridge, "/etc/apk/repositories", content)
   }
 
   fun writeFile(cartridge: CartridgeInfo, virtualPath: String, content: String) {
@@ -382,10 +427,15 @@ class CartridgeRepository(
     } else {
       File(cartridge.upperPath ?: cartridge.lowerPath)
     }
+    var recreatedOverWhiteout = false
     if (!cartridge.isBase) {
-      clearWhiteout(targetRoot, cleanRel)
+      recreatedOverWhiteout = clearWhiteout(targetRoot, cleanRel)
     }
-    File(targetRoot, cleanRel).mkdirs()
+    val dir = File(targetRoot, cleanRel)
+    dir.mkdirs()
+    if (!cartridge.isBase && recreatedOverWhiteout && File(cartridge.lowerPath, cleanRel).exists()) {
+      File(dir, OPAQUE_MARKER).writeText("")
+    }
   }
 
   fun deleteEntry(cartridge: CartridgeInfo, virtualPath: String) {
@@ -403,27 +453,96 @@ class CartridgeRepository(
       upperTarget.deleteRecursively()
     }
     val lowerTarget = File(cartridge.lowerPath, cleanRel)
-    if (lowerTarget.exists()) {
+    if (lowerTarget.exists() && !isLowerBlockedByOpaque(upperRoot, cleanRel)) {
       val parent = upperTarget.parentFile ?: upperRoot
       parent.mkdirs()
       File(parent, "$WHITEOUT_PREFIX${upperTarget.name}").writeText("")
     }
   }
 
+  fun listUpperChanges(cartridge: CartridgeInfo): List<CowChangeEntry> {
+    if (cartridge.isBase) return emptyList()
+    val upperRoot = cartridge.upperPath?.let { File(it) } ?: return emptyList()
+    if (!upperRoot.exists()) return emptyList()
+
+    val entries = mutableListOf<CowChangeEntry>()
+    upperRoot.walkTopDown().forEach { f ->
+      if (f == upperRoot || f.name == OPAQUE_MARKER) return@forEach
+      val rel = f.relativeTo(upperRoot).invariantSeparatorsPath
+      if (f.name.startsWith(WHITEOUT_PREFIX)) {
+        val targetName = f.name.removePrefix(WHITEOUT_PREFIX)
+        val parentRel = f.parentFile?.relativeTo(upperRoot)?.invariantSeparatorsPath.orEmpty()
+        val vRel = if (parentRel.isEmpty()) targetName else "$parentRel/$targetName"
+        entries.add(
+          CowChangeEntry(
+            virtualPath = "/$vRel",
+            isWhiteout = true,
+            isDirectory = File(cartridge.lowerPath, vRel).isDirectory,
+            sizeBytes = 0L,
+            shadowsLower = true,
+          )
+        )
+      } else if (f.isFile) {
+        val shadowsLower = File(cartridge.lowerPath, rel).exists() && !isLowerBlockedByOpaque(upperRoot, rel)
+        entries.add(
+          CowChangeEntry(
+            virtualPath = "/$rel",
+            isWhiteout = false,
+            isDirectory = false,
+            sizeBytes = f.length(),
+            shadowsLower = shadowsLower,
+          )
+        )
+      }
+    }
+    return entries.sortedBy { it.virtualPath }
+  }
+
+  fun revertUpperEntry(cartridge: CartridgeInfo, virtualPath: String) {
+    if (cartridge.isBase) return
+    val cleanRel = normalizeVirtualPath(virtualPath)
+    if (cleanRel.isEmpty()) return
+    val upperRoot = cartridge.upperPath?.let { File(it) } ?: return
+    val upperTarget = File(upperRoot, cleanRel)
+    if (upperTarget.exists()) {
+      upperTarget.deleteRecursively()
+    }
+    clearWhiteout(upperRoot, cleanRel)
+  }
+
   private fun isWhiteouted(upperRoot: File, cleanRel: String): Boolean {
     val parts = cleanRel.split("/")
     var curr = upperRoot
-    for (part in parts) {
+    for (i in parts.indices) {
+      val part = parts[i]
       if (File(curr, "$WHITEOUT_PREFIX$part").exists()) return true
       curr = File(curr, part)
+      if (i < parts.lastIndex && File(curr, OPAQUE_MARKER).exists()) {
+        return !File(curr, parts.subList(i + 1, parts.size).joinToString("/")).exists()
+      }
     }
     return false
   }
 
-  private fun clearWhiteout(upperRoot: File, cleanRel: String) {
+  private fun isLowerBlockedByOpaque(upperRoot: File, cleanRel: String): Boolean {
+    if (cleanRel.isEmpty()) return File(upperRoot, OPAQUE_MARKER).exists()
+    val parts = cleanRel.split("/")
+    var curr = upperRoot
+    for (i in 0 until parts.lastIndex) {
+      curr = File(curr, parts[i])
+      if (File(curr, OPAQUE_MARKER).exists()) return true
+    }
+    return false
+  }
+
+  private fun clearWhiteout(upperRoot: File, cleanRel: String): Boolean {
     val target = File(upperRoot, cleanRel)
     val wh = File(target.parentFile ?: upperRoot, "$WHITEOUT_PREFIX${target.name}")
-    if (wh.exists()) wh.delete()
+    return if (wh.exists()) {
+      wh.delete()
+    } else {
+      false
+    }
   }
 
   private fun buildBaseInfo(): CartridgeInfo = CartridgeInfo(
@@ -444,7 +563,7 @@ class CartridgeRepository(
     var changes = 0
     var whiteouts = 0
     upperDir.walkTopDown().forEach { f ->
-      if (f != upperDir) {
+      if (f != upperDir && f.name != OPAQUE_MARKER) {
         if (f.name.startsWith(WHITEOUT_PREFIX)) whiteouts++
         else if (f.isFile) changes++
       }
@@ -461,6 +580,7 @@ class CartridgeRepository(
 
   companion object {
     const val WHITEOUT_PREFIX = ".wh."
+    const val OPAQUE_MARKER = ".wh..wh..opq"
 
     fun normalizeVirtualPath(path: String): String =
       path.replace('\\', '/')

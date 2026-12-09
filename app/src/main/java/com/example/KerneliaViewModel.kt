@@ -7,6 +7,7 @@ import com.example.cartridge.AlpineInstallProgress
 import com.example.cartridge.AlpineRootfsInstaller
 import com.example.cartridge.CartridgeInfo
 import com.example.cartridge.CartridgeRepository
+import com.example.cartridge.CowChangeEntry
 import com.example.cartridge.CowLayerOrigin
 import com.example.cartridge.VirtualFileEntry
 import com.example.cartridge.VirtualReadResult
@@ -20,8 +21,12 @@ import com.example.pty.ShellLaunchOutcome
 import com.example.pty.ShellLauncher
 import com.example.terminal.TerminalSnapshot
 import com.example.terminal.Vt100Emulator
+import com.example.cartridge.AlpinePackageParser
+import com.example.cartridge.InstalledApkPackage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -58,6 +63,20 @@ data class FilesUiState(
   val statusMessage: String? = null,
 )
 
+data class PackagesUiState(
+  val isOpen: Boolean = false,
+  val cartridge: CartridgeInfo? = null,
+  val isAlpineInstalled: Boolean = false,
+  val installedPackages: List<InstalledApkPackage> = emptyList(),
+  val communityRepoEnabled: Boolean = false,
+)
+
+data class CowChangesUiState(
+  val isOpen: Boolean = false,
+  val cartridge: CartridgeInfo? = null,
+  val entries: List<CowChangeEntry> = emptyList(),
+)
+
 data class KerneliaUiState(
   val cartridges: List<CartridgeInfo> = emptyList(),
   val activeCartridgeId: String = "base-0.1.0",
@@ -68,6 +87,8 @@ data class KerneliaUiState(
   val alpineInstallError: String? = null,
   val terminal: TerminalUiState = TerminalUiState(),
   val files: FilesUiState = FilesUiState(),
+  val packages: PackagesUiState = PackagesUiState(),
+  val cowChanges: CowChangesUiState = CowChangesUiState(),
   val diagnosticReport: DeviceDiagnosticReport? = null,
   val isProbing: Boolean = false,
 ) {
@@ -179,6 +200,9 @@ class KerneliaViewModel @JvmOverloads constructor(
   fun resetClone(cartridge: CartridgeInfo) {
     repository.resetCloneUpper(cartridge)
     refreshCartridges()
+    if (_uiState.value.cowChanges.isOpen && _uiState.value.cowChanges.cartridge?.id == cartridge.id) {
+      openCowChanges(cartridge)
+    }
   }
 
   fun deleteClone(cartridge: CartridgeInfo) {
@@ -189,7 +213,10 @@ class KerneliaViewModel @JvmOverloads constructor(
 
   // --- Terminal ---
 
-  fun startTerminal(cartridge: CartridgeInfo? = _uiState.value.activeCartridge) {
+  fun startTerminal(
+    cartridge: CartridgeInfo? = _uiState.value.activeCartridge,
+    initialCommand: String? = null,
+  ) {
     val target = cartridge ?: return
     if (target.id != _uiState.value.activeCartridgeId) {
       selectCartridge(target.id)
@@ -255,6 +282,9 @@ class KerneliaViewModel @JvmOverloads constructor(
             )
           }
           startReaderLoop(outcome.session)
+          if (!initialCommand.isNullOrBlank()) {
+            sendInput("$initialCommand\r")
+          }
         }
         is ShellLaunchOutcome.Failed -> {
           emulator.feedText("\u001b[1;31mError al iniciar terminal:\u001b[0m ${outcome.reason}\r\n")
@@ -311,6 +341,7 @@ class KerneliaViewModel @JvmOverloads constructor(
           allowFallbackShell = false,
           extraArgs = args,
           asInteractiveShell = false,
+          virtualExePath = entry.virtualPath,
         )
       }
       when (outcome) {
@@ -352,19 +383,45 @@ class KerneliaViewModel @JvmOverloads constructor(
   }
 
   private fun startReaderLoop(session: PtySession) {
+    val dirtySignal = Channel<Unit>(Channel.CONFLATED)
     readerJob = viewModelScope.launch(Dispatchers.IO) {
-      while (isActive && session.isAlive) {
-        val chunk = session.readChunk(4096)
-        if (chunk == null) break
-        emulator.feedBytes(chunk)
-        val snap = emulator.snapshot()
-        _uiState.update { it.copy(terminal = it.terminal.copy(snapshot = snap)) }
+      val publisherJob = launch {
+        for (ignored in dirtySignal) {
+          val snap = emulator.snapshot()
+          _uiState.update { it.copy(terminal = it.terminal.copy(snapshot = snap)) }
+          delay(16)
+        }
+      }
+      try {
+        while (isActive && session.isAlive) {
+          val chunk = session.readChunk(4096) ?: break
+          emulator.feedBytes(chunk)
+          dirtySignal.trySend(Unit)
+        }
+      } finally {
+        dirtySignal.close()
+        publisherJob.join()
       }
       emulator.feedText("\r\n\u001b[33m[Sesión finalizada]\u001b[0m\r\n")
       val snap = emulator.snapshot()
       _uiState.update {
         it.copy(terminal = it.terminal.copy(isRunning = false, snapshot = snap))
       }
+      refreshCartridges()
+    }
+  }
+
+  fun runCommandInTerminal(
+    cartridge: CartridgeInfo? = _uiState.value.activeCartridge,
+    command: String,
+  ) {
+    val target = cartridge ?: return
+    val currentActive = _uiState.value.activeCartridgeId
+    val running = _uiState.value.terminal.isRunning && activeSession != null && target.id == currentActive
+    if (running) {
+      sendInput("$command\r")
+    } else {
+      startTerminal(target, initialCommand = command)
     }
   }
 
@@ -504,6 +561,121 @@ class KerneliaViewModel @JvmOverloads constructor(
     val active = _uiState.value.activeCartridge ?: return
     repository.deleteEntry(active, entry.virtualPath)
     refreshCartridges()
+  }
+
+  // --- Packages (Fase 6: apk-tools over COW) ---
+
+  fun openPackages(cartridge: CartridgeInfo? = _uiState.value.activeCartridge) {
+    val target = cartridge ?: return
+    _uiState.update {
+      it.copy(
+        packages = it.packages.copy(
+          isOpen = true,
+          cartridge = target,
+          isAlpineInstalled = repository.isAlpineInstalled(),
+        )
+      )
+    }
+    refreshPackages(target)
+  }
+
+  fun refreshPackages(cartridge: CartridgeInfo? = _uiState.value.packages.cartridge) {
+    val target = cartridge ?: return
+    viewModelScope.launch {
+      val (installedReady, pkgs, communityEnabled) = withContext(Dispatchers.IO) {
+        val ready = repository.isAlpineInstalled()
+        val installed = repository.listInstalledPackages(target)
+        val reposText = repository.readApkRepositories(target)
+        Triple(ready, installed, AlpinePackageParser.isCommunityRepoEnabled(reposText))
+      }
+      _uiState.update {
+        it.copy(
+          packages = it.packages.copy(
+            cartridge = target,
+            isAlpineInstalled = installedReady,
+            installedPackages = pkgs,
+            communityRepoEnabled = communityEnabled,
+          )
+        )
+      }
+    }
+  }
+
+  fun toggleCommunityRepo(enable: Boolean) {
+    val target = _uiState.value.packages.cartridge ?: return
+    viewModelScope.launch {
+      val communityEnabled = withContext(Dispatchers.IO) {
+        val current = repository.readApkRepositories(target)
+        val updated = AlpinePackageParser.toggleCommunityRepo(current, enable)
+        repository.saveApkRepositories(target, updated)
+        AlpinePackageParser.isCommunityRepoEnabled(updated)
+      }
+      refreshCartridges()
+      _uiState.update { state ->
+        val freshCartridge = state.cartridges.firstOrNull { it.id == target.id } ?: target
+        state.copy(
+          packages = state.packages.copy(
+            cartridge = freshCartridge,
+            communityRepoEnabled = communityEnabled,
+          )
+        )
+      }
+    }
+  }
+
+  fun closePackages() {
+    _uiState.update { it.copy(packages = it.packages.copy(isOpen = false)) }
+  }
+
+  fun sanitizeApkPackageTokens(raw: String): String =
+    raw.trim()
+      .split(Regex("\\s+"))
+      .map { it.replace(Regex("[^a-zA-Z0-9._+\\-]"), "") }
+      .filter { it.isNotEmpty() }
+      .joinToString(" ")
+
+  // --- COW Changes Inspector ---
+
+  fun openCowChanges(cartridge: CartridgeInfo) {
+    if (cartridge.isBase) return
+    viewModelScope.launch {
+      val entries = withContext(Dispatchers.IO) {
+        repository.listUpperChanges(cartridge)
+      }
+      _uiState.update {
+        it.copy(
+          cowChanges = CowChangesUiState(
+            isOpen = true,
+            cartridge = cartridge,
+            entries = entries,
+          )
+        )
+      }
+    }
+  }
+
+  fun revertCowEntry(entry: CowChangeEntry) {
+    val target = _uiState.value.cowChanges.cartridge ?: return
+    viewModelScope.launch {
+      val updated = withContext(Dispatchers.IO) {
+        repository.revertUpperEntry(target, entry.virtualPath)
+        repository.listUpperChanges(target)
+      }
+      refreshCartridges()
+      _uiState.update { state ->
+        val freshCartridge = state.cartridges.firstOrNull { it.id == target.id } ?: target
+        state.copy(
+          cowChanges = state.cowChanges.copy(
+            cartridge = freshCartridge,
+            entries = updated,
+          )
+        )
+      }
+    }
+  }
+
+  fun closeCowChanges() {
+    _uiState.update { it.copy(cowChanges = it.cowChanges.copy(isOpen = false)) }
   }
 
   // --- Diagnostics ---

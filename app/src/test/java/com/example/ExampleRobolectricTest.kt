@@ -72,6 +72,10 @@ class ExampleRobolectricTest {
     composeTestRule.onNodeWithTag("cartridges_list")
       .performScrollToNode(hasTestTag("cartridge_card_laboratorio"))
     composeTestRule.onNodeWithTag("cartridge_card_laboratorio").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("inspect_cow_laboratorio").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("close_cow_changes_button").performClick()
+    composeTestRule.waitForIdle()
 
     // Navigate to Files tab
     composeTestRule.onNodeWithTag("nav_archivos").performClick()
@@ -106,6 +110,10 @@ class ExampleRobolectricTest {
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("terminal_paste_button").performClick()
     composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("terminal_packages_button").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("close_packages_button").performClick()
+    composeTestRule.waitForIdle()
 
     assertTrue(fakeLauncher.launchedCount >= 1)
     assertTrue(fakeLauncher.writtenPayloads.any { it.contains("echo ok") })
@@ -126,6 +134,7 @@ private class FakeShellLauncher : ShellLauncher {
     allowFallbackShell: Boolean,
     extraArgs: List<String>,
     asInteractiveShell: Boolean,
+    virtualExePath: String?,
   ): ShellLaunchOutcome {
     launchedCount++
     val queue = LinkedBlockingQueue<ByteArray>()

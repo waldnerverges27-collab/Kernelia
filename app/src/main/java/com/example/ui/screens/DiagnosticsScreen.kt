@@ -134,6 +134,7 @@ fun DiagnosticsScreen(
             DiagRow("Prueba PTY propio (libkprobe_exec.so)", report.nativeBinRoundtripResult)
             DiagRow("Prueba Userland ELF (libkexec.so)", report.userlandElfRoundtripResult)
             DiagRow("Prueba Alpine BusyBox (PT_INTERP)", report.alpineBusyboxPtInterpResult)
+            DiagRow("Prueba COW + .wh.* + apk (Fase 6)", report.alpineCowAndApkProbeResult)
             DiagRow("nativeLibraryDir", report.nativeLibDir)
           }
         }

@@ -15,6 +15,7 @@ data class TerminalCell(
   companion object {
     const val DEFAULT_FG = -1
     const val DEFAULT_BG = -1
+    val BLANK = TerminalCell()
   }
 }
 
@@ -27,9 +28,12 @@ data class TerminalSnapshot(
   val scrollbackCount: Int,
   val revision: Long,
   val scrollbackLines: List<List<TerminalCell>> = emptyList(),
+  val scrollbackRevision: Long = 0L,
+  val isAltScreen: Boolean = false,
 ) {
   fun toPlainText(): String {
-    val allLines = (scrollbackLines + visibleLines).map { row ->
+    val combined = if (isAltScreen) visibleLines else (scrollbackLines + visibleLines)
+    val allLines = combined.map { row ->
       val lastNonSpace = row.indexOfLast { it.ch != ' ' }
       if (lastNonSpace < 0) "" else buildString(lastNonSpace + 1) {
         for (i in 0..lastNonSpace) append(row[i].ch)
@@ -53,16 +57,28 @@ class Vt100Emulator(
 
   private var cursorCol = 0
   private var cursorRow = 0
+  private var savedCol = 0
+  private var savedRow = 0
   private var fgIndex = TerminalCell.DEFAULT_FG
   private var bgIndex = TerminalCell.DEFAULT_BG
   private var bold = false
   private var inverse = false
   private var revision = 0L
+  private var scrollbackRevision = 0L
 
-  private val scrollback = ArrayDeque<MutableList<TerminalCell>>()
+  private var scrollTop = 0
+  private var scrollBottom = rows - 1
+
+  private val scrollback = ArrayDeque<List<TerminalCell>>()
+  private var cachedScrollback: List<List<TerminalCell>> = emptyList()
   private var screen = MutableList(rows) { blankLine(cols) }
 
-  private enum class ParseState { GROUND, ESC, CSI }
+  private var inAltScreen = false
+  private var primaryScreenBackup: MutableList<MutableList<TerminalCell>>? = null
+  private var primaryCursorCol = 0
+  private var primaryCursorRow = 0
+
+  private enum class ParseState { GROUND, ESC, CSI, OSC, OSC_ESC }
   private var parseState = ParseState.GROUND
   private val csiBuffer = StringBuilder()
 
@@ -111,24 +127,40 @@ class Vt100Emulator(
     val targetRows = newRows.coerceIn(4, 120)
     if (targetCols == cols && targetRows == rows) return
 
-    val resizedScreen = MutableList(targetRows) { r ->
-      val oldLine = screen.getOrNull(r)
-      MutableList(targetCols) { c ->
-        oldLine?.getOrNull(c) ?: TerminalCell()
-      }
-    }
+    screen = resizeMatrix(screen, targetCols, targetRows)
+    primaryScreenBackup = primaryScreenBackup?.let { resizeMatrix(it, targetCols, targetRows) }
     cols = targetCols
     rows = targetRows
-    screen = resizedScreen
+    scrollTop = 0
+    scrollBottom = rows - 1
     cursorCol = cursorCol.coerceIn(0, cols - 1)
     cursorRow = cursorRow.coerceIn(0, rows - 1)
+    primaryCursorCol = primaryCursorCol.coerceIn(0, cols - 1)
+    primaryCursorRow = primaryCursorRow.coerceIn(0, rows - 1)
     revision++
+  }
+
+  private fun resizeMatrix(
+    matrix: MutableList<MutableList<TerminalCell>>,
+    targetCols: Int,
+    targetRows: Int,
+  ): MutableList<MutableList<TerminalCell>> = MutableList(targetRows) { r ->
+    val oldLine = matrix.getOrNull(r)
+    MutableList(targetCols) { c ->
+      oldLine?.getOrNull(c) ?: TerminalCell.BLANK
+    }
   }
 
   @Synchronized
   fun clear() {
     scrollback.clear()
+    cachedScrollback = emptyList()
+    scrollbackRevision++
+    inAltScreen = false
+    primaryScreenBackup = null
     screen = MutableList(rows) { blankLine(cols) }
+    scrollTop = 0
+    scrollBottom = rows - 1
     cursorCol = 0
     cursorRow = 0
     revision++
@@ -141,9 +173,11 @@ class Vt100Emulator(
     cursorCol = cursorCol,
     cursorRow = cursorRow,
     visibleLines = screen.map { it.toList() },
-    scrollbackCount = scrollback.size,
+    scrollbackCount = if (inAltScreen) 0 else cachedScrollback.size,
     revision = revision,
-    scrollbackLines = scrollback.map { it.toList() },
+    scrollbackLines = if (inAltScreen) emptyList() else cachedScrollback,
+    scrollbackRevision = if (inAltScreen) -1L else scrollbackRevision,
+    isAltScreen = inAltScreen,
   )
 
   private fun processChar(ch: Char) {
@@ -151,7 +185,7 @@ class Vt100Emulator(
       ParseState.GROUND -> when (ch) {
         '\u001b' -> parseState = ParseState.ESC
         '\r' -> cursorCol = 0
-        '\n' -> lineFeed()
+        '\n', '\u000b', '\u000c' -> lineFeed()
         '\b' -> if (cursorCol > 0) cursorCol--
         '\t' -> {
           val nextStop = ((cursorCol / 8) + 1) * 8
@@ -165,12 +199,50 @@ class Vt100Emulator(
           csiBuffer.clear()
           parseState = ParseState.CSI
         }
+        ']' -> {
+          parseState = ParseState.OSC
+        }
+        '7' -> {
+          savedCol = cursorCol
+          savedRow = cursorRow
+          parseState = ParseState.GROUND
+        }
+        '8' -> {
+          cursorCol = savedCol.coerceIn(0, cols - 1)
+          cursorRow = savedRow.coerceIn(0, rows - 1)
+          parseState = ParseState.GROUND
+        }
+        'M' -> {
+          reverseIndex()
+          parseState = ParseState.GROUND
+        }
+        'D' -> {
+          lineFeed()
+          parseState = ParseState.GROUND
+        }
+        'E' -> {
+          cursorCol = 0
+          lineFeed()
+          parseState = ParseState.GROUND
+        }
         'c' -> {
           resetAttrs()
           clear()
           parseState = ParseState.GROUND
         }
+        '(', ')', '*', '+' -> {
+          // Character set designation; ignore next single char safely by staying grounded on common ASCII
+          parseState = ParseState.GROUND
+        }
         else -> parseState = ParseState.GROUND
+      }
+      ParseState.OSC -> when (ch) {
+        '\u0007' -> parseState = ParseState.GROUND
+        '\u001b' -> parseState = ParseState.OSC_ESC
+        else -> Unit
+      }
+      ParseState.OSC_ESC -> {
+        parseState = if (ch == '\\') ParseState.GROUND else ParseState.OSC
       }
       ParseState.CSI -> {
         if (ch.code in 0x40..0x7E) {
@@ -201,32 +273,156 @@ class Vt100Emulator(
   }
 
   private fun lineFeed() {
-    if (cursorRow < rows - 1) {
-      cursorRow++
-    } else {
-      val evicted = screen.removeAt(0)
-      scrollback.addLast(evicted)
-      while (scrollback.size > maxScrollback) {
-        scrollback.removeFirst()
+    if (cursorRow == scrollBottom) {
+      val evicted = screen.removeAt(scrollTop)
+      if (!inAltScreen && scrollTop == 0) {
+        scrollback.addLast(evicted.toList())
+        while (scrollback.size > maxScrollback) {
+          scrollback.removeFirst()
+        }
+        cachedScrollback = scrollback.toList()
+        scrollbackRevision++
       }
-      screen.add(blankLine(cols))
+      screen.add(scrollBottom, blankLine(cols))
+    } else if (cursorRow < rows - 1) {
+      cursorRow++
     }
   }
 
+  private fun reverseIndex() {
+    if (cursorRow == scrollTop) {
+      screen.removeAt(scrollBottom)
+      screen.add(scrollTop, blankLine(cols))
+    } else if (cursorRow > 0) {
+      cursorRow--
+    }
+  }
+
+  private fun enterAltScreen() {
+    if (inAltScreen) return
+    primaryScreenBackup = screen
+    primaryCursorCol = cursorCol
+    primaryCursorRow = cursorRow
+    screen = MutableList(rows) { blankLine(cols) }
+    scrollTop = 0
+    scrollBottom = rows - 1
+    cursorCol = 0
+    cursorRow = 0
+    inAltScreen = true
+    scrollbackRevision++
+  }
+
+  private fun exitAltScreen() {
+    if (!inAltScreen) return
+    screen = primaryScreenBackup ?: MutableList(rows) { blankLine(cols) }
+    primaryScreenBackup = null
+    scrollTop = 0
+    scrollBottom = rows - 1
+    cursorCol = primaryCursorCol.coerceIn(0, cols - 1)
+    cursorRow = primaryCursorRow.coerceIn(0, rows - 1)
+    inAltScreen = false
+    scrollbackRevision++
+  }
+
   private fun handleCsi(rawParams: String, cmd: Char) {
-    val clean = rawParams.removePrefix("?")
+    val isPrivate = rawParams.startsWith("?")
+    val clean = rawParams.removePrefix("?").removePrefix(">")
     val params = if (clean.isEmpty()) emptyList() else clean.split(';').map { it.toIntOrNull() ?: 0 }
     fun p(idx: Int, default: Int = 1): Int = params.getOrNull(idx)?.takeIf { it > 0 } ?: default
 
+    if (isPrivate && (cmd == 'h' || cmd == 'l')) {
+      for (mode in params) {
+        if (mode == 1049 || mode == 47 || mode == 1047) {
+          if (cmd == 'h') enterAltScreen() else exitAltScreen()
+        }
+      }
+      return
+    }
+
     when (cmd) {
-      'A' -> cursorRow = (cursorRow - p(0)).coerceAtLeast(0)
-      'B' -> cursorRow = (cursorRow + p(0)).coerceAtMost(rows - 1)
+      'A' -> cursorRow = (cursorRow - p(0)).coerceAtLeast(scrollTop)
+      'B' -> cursorRow = (cursorRow + p(0)).coerceAtMost(scrollBottom)
       'C' -> cursorCol = (cursorCol + p(0)).coerceAtMost(cols - 1)
       'D' -> cursorCol = (cursorCol - p(0)).coerceAtLeast(0)
+      'E' -> {
+        cursorRow = (cursorRow + p(0)).coerceAtMost(scrollBottom)
+        cursorCol = 0
+      }
+      'F' -> {
+        cursorRow = (cursorRow - p(0)).coerceAtLeast(scrollTop)
+        cursorCol = 0
+      }
       'G' -> cursorCol = (p(0) - 1).coerceIn(0, cols - 1)
+      'd' -> cursorRow = (p(0) - 1).coerceIn(0, rows - 1)
       'H', 'f' -> {
         cursorRow = (p(0) - 1).coerceIn(0, rows - 1)
         cursorCol = (p(1) - 1).coerceIn(0, cols - 1)
+      }
+      's' -> {
+        savedCol = cursorCol
+        savedRow = cursorRow
+      }
+      'u' -> {
+        cursorCol = savedCol.coerceIn(0, cols - 1)
+        cursorRow = savedRow.coerceIn(0, rows - 1)
+      }
+      'r' -> {
+        val top = (p(0, 1) - 1).coerceIn(0, rows - 1)
+        val bottom = (p(1, rows) - 1).coerceIn(0, rows - 1)
+        if (top < bottom) {
+          scrollTop = top
+          scrollBottom = bottom
+        } else {
+          scrollTop = 0
+          scrollBottom = rows - 1
+        }
+        cursorCol = 0
+        cursorRow = 0
+      }
+      'L' -> {
+        if (cursorRow in scrollTop..scrollBottom) {
+          val n = p(0).coerceAtMost(scrollBottom - cursorRow + 1)
+          repeat(n) {
+            screen.removeAt(scrollBottom)
+            screen.add(cursorRow, blankLine(cols))
+          }
+        }
+      }
+      'M' -> {
+        if (cursorRow in scrollTop..scrollBottom) {
+          val n = p(0).coerceAtMost(scrollBottom - cursorRow + 1)
+          repeat(n) {
+            screen.removeAt(cursorRow)
+            screen.add(scrollBottom, blankLine(cols))
+          }
+        }
+      }
+      '@' -> {
+        val line = screen[cursorRow]
+        val n = p(0).coerceAtMost(cols - cursorCol)
+        if (n > 0 && cursorCol < cols) {
+          for (c in (cols - 1) downTo (cursorCol + n)) {
+            line[c] = line[c - n]
+          }
+          for (c in cursorCol until (cursorCol + n).coerceAtMost(cols)) {
+            line[c] = TerminalCell.BLANK
+          }
+        }
+      }
+      'P' -> {
+        val line = screen[cursorRow]
+        val n = p(0).coerceAtMost(cols - cursorCol)
+        if (n > 0 && cursorCol < cols) {
+          for (c in cursorCol until (cols - n)) {
+            line[c] = line[c + n]
+          }
+          for (c in (cols - n) until cols) {
+            line[c] = TerminalCell.BLANK
+          }
+        }
+      }
+      'X' -> {
+        clearLineRange(cursorRow, cursorCol, (cursorCol + p(0)).coerceAtMost(cols))
       }
       'J' -> {
         when (params.firstOrNull() ?: 0) {
@@ -257,20 +453,31 @@ class Vt100Emulator(
   }
 
   private fun applySgr(codes: List<Int>) {
-    for (code in codes) {
-      when (code) {
+    var i = 0
+    while (i < codes.size) {
+      when (val code = codes[i]) {
         0 -> resetAttrs()
         1 -> bold = true
         7 -> inverse = true
         22 -> bold = false
         27 -> inverse = false
         in 30..37 -> fgIndex = code - 30
+        38 -> {
+          // Skip extended 256/truecolor params safely so colors don't desync
+          if (i + 1 < codes.size && codes[i + 1] == 5) i += 2
+          else if (i + 1 < codes.size && codes[i + 1] == 2) i += 4
+        }
         39 -> fgIndex = TerminalCell.DEFAULT_FG
         in 40..47 -> bgIndex = code - 40
+        48 -> {
+          if (i + 1 < codes.size && codes[i + 1] == 5) i += 2
+          else if (i + 1 < codes.size && codes[i + 1] == 2) i += 4
+        }
         49 -> bgIndex = TerminalCell.DEFAULT_BG
         in 90..97 -> fgIndex = (code - 90) + 8
         in 100..107 -> bgIndex = (code - 100) + 8
       }
+      i++
     }
   }
 
@@ -284,10 +491,10 @@ class Vt100Emulator(
   private fun clearLineRange(row: Int, startCol: Int, endCol: Int) {
     val line = screen[row]
     for (c in startCol.coerceAtLeast(0) until endCol.coerceAtMost(cols)) {
-      line[c] = TerminalCell()
+      line[c] = TerminalCell.BLANK
     }
   }
 
   private fun blankLine(width: Int): MutableList<TerminalCell> =
-    MutableList(width) { TerminalCell() }
+    MutableList(width) { TerminalCell.BLANK }
 }

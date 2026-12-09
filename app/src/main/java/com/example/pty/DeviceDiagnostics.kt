@@ -41,6 +41,7 @@ object DeviceDiagnostics {
     var nativeBinRoundtrip = "No disponible (libkpty.so no cargada)"
     var userlandElfRoundtrip = "No disponible (libkpty.so no cargada)"
     var alpineBusyboxPtInterp = "Alpine no instalado"
+    var alpineCowAndApk = "Alpine no instalado"
     if (KptyNative.isLoaded) {
       probes.add(runProbe("1. /system/bin/sh", "/system/bin/sh"))
 
@@ -110,6 +111,12 @@ object DeviceDiagnostics {
           busyboxPath = busyboxSymlinkPath.absolutePath,
           rootfsDir = rootfsDir,
         )
+        alpineCowAndApk = runAlpineCowAndApkProbe(
+          kexecPath = kexecFile.absolutePath,
+          busyboxPath = busyboxSymlinkPath.absolutePath,
+          rootfsDir = rootfsDir,
+          filesDir = context.filesDir,
+        )
       }
     } else {
       probes.add(
@@ -144,6 +151,7 @@ object DeviceDiagnostics {
       nativeBinRoundtripResult = nativeBinRoundtrip,
       userlandElfRoundtripResult = userlandElfRoundtrip,
       alpineBusyboxPtInterpResult = alpineBusyboxPtInterp,
+      alpineCowAndApkProbeResult = alpineCowAndApk,
     )
   }
 
@@ -198,6 +206,86 @@ object DeviceDiagnostics {
       }
     } catch (t: Throwable) {
       "Excepción Alpine kexec: ${t.message}"
+    }
+  }
+
+  private fun runAlpineCowAndApkProbe(
+    kexecPath: String,
+    busyboxPath: String,
+    rootfsDir: File,
+    filesDir: File,
+  ): String {
+    val tempUpper = File(filesDir, "kernelia_diag_cow_upper")
+    tempUpper.deleteRecursively()
+    tempUpper.mkdirs()
+    val probeScript = """
+      set -e
+      test "${'$'}(id -u)" = "0"
+      if command -v stat >/dev/null 2>&1; then
+        test "${'$'}(stat -c %u /etc)" = "0"
+      fi
+      cd /etc && test "${'$'}(pwd)" = "/etc"
+      cd /etc/apk/.. && test "${'$'}(pwd)" = "/etc"
+      cd /etc/. && test "${'$'}(pwd)" = "/etc"
+      if command -v realpath >/dev/null 2>&1; then
+        test "${'$'}(realpath /bin/sh)" = "/bin/busybox"
+      fi
+      echo "cow-test" > /tmp/k_cow_probe
+      echo "clon-diag" > /etc/hostname
+      mkdir -p /tmp/k_rmdir_test && echo x > /tmp/k_rmdir_test/f && rm -rf /tmp/k_rmdir_test
+      mkdir -p /etc/apk_opq_test && touch /etc/apk_opq_test/a && rm -rf /etc/apk_opq_test && mkdir -p /etc/apk_opq_test
+      rm -rf /etc/apk_opq_test
+      rm -f /etc/hosts
+      apk --version >/dev/null
+      test -f /etc/apk/repositories
+      test -f /etc/resolv.conf
+      echo "KERNELIA_COW_APK_READY_OK"
+    """.trimIndent()
+    return try {
+      val json = KptyNative.nativeLaunchPty(
+        exePath = kexecPath,
+        cwd = rootfsDir.absolutePath,
+        argv = arrayOf(kexecPath, busyboxPath, "sh", "-c", probeScript),
+        envp = arrayOf(
+          "TERM=xterm-256color",
+          "HOME=/root",
+          "KERNELIA_LOWER=${rootfsDir.absolutePath}",
+          "KERNELIA_UPPER=${tempUpper.absolutePath}",
+          "KERNELIA_ROOT=${tempUpper.absolutePath}",
+          "KERNELIA_FAKE_ROOT=1",
+          "KERNELIA_KEXEC_TRACE=1",
+          "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/system/bin",
+        ),
+        cols = 80,
+        rows = 24,
+      )
+      val report = LaunchReport.fromJson(json)
+      if (!report.isSuccess) {
+        return "Fallo al lanzar sonda COW/apk: ${report.summaryError()}"
+      }
+      val sb = StringBuilder()
+      var chunks = 0
+      while (chunks < 24) {
+        val data = KptyNative.nativeReadPty(report.masterFd, 2048) ?: break
+        sb.append(data.decodeToString())
+        chunks++
+        if (sb.contains("KERNELIA_COW_APK_READY_OK")) break
+      }
+      val waitStatus = KptyNative.nativeWaitPidStatus(report.pid)
+      KptyNative.nativeClosePty(report.masterFd, report.pid)
+      val out = sb.toString().replace("\r", "").trim().replace("\n", " | ")
+      val copyUpOk = File(tempUpper, "etc/hostname").takeIf { it.isFile }?.readText()?.trim() == "clon-diag"
+      val whiteoutOk = File(tempUpper, "etc/.wh.hosts").exists()
+      val baseUntouched = File(rootfsDir, "etc/hosts").exists()
+      if (sb.contains("KERNELIA_COW_APK_READY_OK") && copyUpOk && whiteoutOk && baseUntouched) {
+        "OK -> copy-up + .wh.* + ./.. + apk listos"
+      } else {
+        "Incompleto (ok=${sb.contains("KERNELIA_COW_APK_READY_OK")}, copyUp=$copyUpOk, wh=$whiteoutOk, base=$baseUntouched, $waitStatus) -> $out"
+      }
+    } catch (t: Throwable) {
+      "Excepción sonda COW/apk: ${t.message}"
+    } finally {
+      tempUpper.deleteRecursively()
     }
   }
 

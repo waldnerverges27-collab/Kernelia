@@ -111,6 +111,7 @@ interface ShellLauncher {
     allowFallbackShell: Boolean = true,
     extraArgs: List<String> = emptyList(),
     asInteractiveShell: Boolean = true,
+    virtualExePath: String? = null,
   ): ShellLaunchOutcome
 }
 
@@ -139,6 +140,7 @@ class AndroidShellLauncher(
     allowFallbackShell: Boolean,
     extraArgs: List<String>,
     asInteractiveShell: Boolean,
+    virtualExePath: String?,
   ): ShellLaunchOutcome {
     val workDir = File(cwd).takeIf { it.exists() && it.isDirectory } ?: File("/")
     val envArray = env.entries.map { "${it.key}=${it.value}" }.toTypedArray()
@@ -160,13 +162,25 @@ class AndroidShellLauncher(
 
       if (isCartridgeElf && kexecExePath != null && File(kexecExePath).exists()) {
         launchExe = kexecExePath
-        argv = when {
-          extraArgs.isNotEmpty() -> arrayOf(kexecExePath, resolvedPref.absolutePath) + extraArgs.toTypedArray()
-          !asInteractiveShell -> arrayOf(kexecExePath, resolvedPref.absolutePath)
-          resolvedPref.name.contains("busybox", ignoreCase = true) ->
-            arrayOf(kexecExePath, resolvedPref.absolutePath, "sh", "-il")
-          else -> arrayOf(kexecExePath, resolvedPref.absolutePath, "-il")
+        val prefixArgs = if (!virtualExePath.isNullOrBlank()) {
+          arrayOf(kexecExePath, "--kexec-bin", resolvedPref.absolutePath, "--kexec-vpath", virtualExePath, "--")
+        } else {
+          arrayOf(kexecExePath, resolvedPref.absolutePath)
         }
+        val guestArgs = when {
+          extraArgs.isNotEmpty() -> {
+            if (!virtualExePath.isNullOrBlank()) arrayOf(virtualExePath) + extraArgs.toTypedArray()
+            else extraArgs.toTypedArray()
+          }
+          !asInteractiveShell -> {
+            if (!virtualExePath.isNullOrBlank()) arrayOf(virtualExePath)
+            else emptyArray()
+          }
+          resolvedPref.name.contains("busybox", ignoreCase = true) ->
+            arrayOf("sh", "-il")
+          else -> arrayOf("-il")
+        }
+        argv = prefixArgs + guestArgs
         mode = ShellEngineMode.KPTY_KEXEC_USERLAND
       } else {
         launchExe = preferredExecutable

@@ -128,7 +128,13 @@ object AlpineRootfsInstaller {
         extractTarGz(
           inputStream = raw,
           destRoot = baseRootfsDir,
-          preserveExisting = setOf("etc/kernelia-release", "etc/hostname", "etc/profile"),
+          preserveExisting = setOf(
+            "etc/kernelia-release",
+            "etc/hostname",
+            "etc/hosts",
+            "etc/profile",
+            "etc/resolv.conf",
+          ),
         ) { count, path ->
           if (count % 25 == 0) {
             onProgress(
@@ -145,8 +151,8 @@ object AlpineRootfsInstaller {
       // Ensure DNS config and Kernelia metadata exist after extraction
       val etcDir = File(baseRootfsDir, "etc").apply { mkdirs() }
       val resolv = File(etcDir, "resolv.conf")
-      if (!resolv.exists()) {
-        resolv.writeText("nameserver 1.1.1.1\nnameserver 8.8.8.8\n")
+      if (!resolv.exists() || resolv.readText().isBlank()) {
+        resolv.writeText("nameserver 8.8.8.8\nnameserver 1.1.1.1\n")
       }
       val kerneliaRelease = File(etcDir, "kernelia-release")
       kerneliaRelease.writeText(
