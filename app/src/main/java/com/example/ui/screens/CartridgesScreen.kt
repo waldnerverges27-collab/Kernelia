@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -12,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Refresh
@@ -60,6 +65,7 @@ import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material.icons.filled.UploadFile
 import com.example.R
 import com.example.cartridge.AlpineInstallProgress
 import com.example.cartridge.CartridgeInfo
@@ -83,13 +89,38 @@ fun CartridgesScreen(
   onResetClone: (CartridgeInfo) -> Unit,
   onDeleteClone: (CartridgeInfo) -> Unit,
   modifier: Modifier = Modifier,
+  cartridgeStatusMessage: String? = null,
+  onExportCartridge: (CartridgeInfo, Uri) -> Unit = { _, _ -> },
+  onImportCartridgeArchive: (String, Uri) -> Unit = { _, _ -> },
 ) {
   var showCloneDialog by remember { mutableStateOf(false) }
   var cloneName by remember { mutableStateOf("pruebas") }
   var cloneSource by remember { mutableStateOf<CartridgeInfo?>(null) }
   var showCustomUrlDialog by remember { mutableStateOf(false) }
+  var pendingExportTarget by remember { mutableStateOf<CartridgeInfo?>(null) }
+  var pendingImportUri by remember { mutableStateOf<Uri?>(null) }
+  var importCloneName by remember { mutableStateOf("respaldo") }
   var customUrl by remember {
     mutableStateOf("https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz")
+  }
+
+  val exportLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.CreateDocument("application/gzip")
+  ) { uri ->
+    val target = pendingExportTarget
+    pendingExportTarget = null
+    if (uri != null && target != null) {
+      onExportCartridge(target, uri)
+    }
+  }
+
+  val importLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument()
+  ) { uri ->
+    if (uri != null) {
+      importCloneName = "respaldo-${cartridges.size}"
+      pendingImportUri = uri
+    }
   }
 
   Box(modifier = modifier.fillMaxSize()) {
@@ -127,12 +158,34 @@ fun CartridgesScreen(
             text = "Cartuchos e instancias COW",
             style = MaterialTheme.typography.titleLarge,
             color = MaterialTheme.colorScheme.onBackground,
+            modifier = Modifier.weight(1f),
           )
-          Text(
-            text = "${cartridges.size} activos",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.primary,
-          )
+          OutlinedButton(
+            onClick = { importLauncher.launch(arrayOf("application/gzip", "application/x-gzip", "*/*")) },
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+            modifier = Modifier.heightIn(min = 48.dp).testTag("import_cartridge_button"),
+          ) {
+            Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("Importar .tar.gz", style = MaterialTheme.typography.labelSmall)
+          }
+        }
+      }
+
+      if (!cartridgeStatusMessage.isNullOrBlank()) {
+        item {
+          Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth().testTag("cartridge_status_banner"),
+          ) {
+            Text(
+              text = cartridgeStatusMessage,
+              style = MaterialTheme.typography.bodySmall,
+              color = MaterialTheme.colorScheme.onSecondaryContainer,
+              modifier = Modifier.padding(12.dp),
+            )
+          }
         }
       }
 
@@ -145,6 +198,10 @@ fun CartridgesScreen(
           onOpenFiles = { onOpenFiles(item) },
           onOpenPackages = { onOpenPackages(item) },
           onInspectCowChanges = { onInspectCowChanges(item) },
+          onExport = {
+            pendingExportTarget = item
+            exportLauncher.launch("kernelia-${item.id}.tar.gz")
+          },
           onReset = { onResetClone(item) },
           onDelete = { onDeleteClone(item) },
         )
@@ -253,6 +310,47 @@ fun CartridgesScreen(
       },
       dismissButton = {
         TextButton(onClick = { showCustomUrlDialog = false }) {
+          Text("Cancelar")
+        }
+      },
+    )
+  }
+
+  if (pendingImportUri != null) {
+    AlertDialog(
+      onDismissRequest = { pendingImportUri = null },
+      title = { Text("Importar respaldo .tar.gz como clon") },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+          Text(
+            "Se creará un clon COW aislado sin modificar base-0.1.0 con el contenido del archivo .tar.gz.",
+            style = MaterialTheme.typography.bodySmall,
+          )
+          OutlinedTextField(
+            value = importCloneName,
+            onValueChange = { importCloneName = it },
+            label = { Text("Nombre del clon importado") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("import_cartridge_name_input"),
+          )
+        }
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            val uri = pendingImportUri
+            pendingImportUri = null
+            if (uri != null) {
+              onImportCartridgeArchive(importCloneName, uri)
+            }
+          },
+          modifier = Modifier.testTag("confirm_import_cartridge_button"),
+        ) {
+          Text("Importar clon")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { pendingImportUri = null }) {
           Text("Cancelar")
         }
       },
@@ -468,6 +566,7 @@ private fun CartridgeCard(
   onOpenFiles: () -> Unit,
   onOpenPackages: () -> Unit,
   onInspectCowChanges: () -> Unit,
+  onExport: () -> Unit,
   onReset: () -> Unit,
   onDelete: () -> Unit,
 ) {
@@ -519,24 +618,39 @@ private fun CartridgeCard(
             )
           }
         }
-        Surface(
-          color = if (cartridge.isBase) {
-            MaterialTheme.colorScheme.secondaryContainer
-          } else {
-            MaterialTheme.colorScheme.primaryContainer
-          },
-          shape = RoundedCornerShape(8.dp),
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-          Text(
-            text = if (cartridge.isBase) "BASE" else "CLON COW",
-            style = MaterialTheme.typography.labelSmall,
+          IconButton(
+            onClick = onExport,
+            modifier = Modifier.testTag("export_cartridge_${cartridge.id}"),
+          ) {
+            Icon(
+              Icons.Filled.Download,
+              contentDescription = "Exportar ${cartridge.name} a .tar.gz",
+              tint = MaterialTheme.colorScheme.secondary,
+            )
+          }
+          Surface(
             color = if (cartridge.isBase) {
-              MaterialTheme.colorScheme.onSecondaryContainer
+              MaterialTheme.colorScheme.secondaryContainer
             } else {
-              MaterialTheme.colorScheme.onPrimaryContainer
+              MaterialTheme.colorScheme.primaryContainer
             },
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-          )
+            shape = RoundedCornerShape(8.dp),
+          ) {
+            Text(
+              text = if (cartridge.isBase) "BASE" else "CLON COW",
+              style = MaterialTheme.typography.labelSmall,
+              color = if (cartridge.isBase) {
+                MaterialTheme.colorScheme.onSecondaryContainer
+              } else {
+                MaterialTheme.colorScheme.onPrimaryContainer
+              },
+              modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+          }
         }
       }
 

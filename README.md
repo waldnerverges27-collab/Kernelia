@@ -98,9 +98,9 @@ El APK generado queda en `app/build/outputs/apk/debug/app-debug.apk`.
 2. **Fase 2 — Cartuchos COW (`lower`/`upper`/`.wh.*`) + Emulador VT100 + UI Compose** ✅ Completada.
 3. **Fase 3 — Bypass de `ERRNO 13` con cargador *userland* ELF64 (`libkexec.so`)** ✅ Verificada en hardware Android 15.
 4. **Fase 4 — Soporte `PT_INTERP` (`ld-musl-aarch64.so.1`) e instalador Alpine ARM64** ✅ Verificada en hardware (`KERNELIA_ALPINE_PT_INTERP_OK`).
-5. **Fase 5 — Virtualización VFS COW en tiempo real + encadenamiento de subprocesos `execve` (`kexec_vfs.c`)** ✅ Verificada en hardware (`3.21.10 | apk-tools 2.14.13 | KERNELIA_ALPINE_PT_INTERP_OK`):
-   Supervisor `ptrace` que intercepta llamadas `openat`, `faccessat`, `newfstatat`, `statx`, `readlinkat`, `mkdirat`, `unlinkat`, `renameat`, `symlinkat`, `linkat`, `chdir`, `getcwd`, `getdents64`, `execve`/`execveat` (incluyendo *shebangs* `#!` y `/proc/self/exe`), `copy-up`, *whiteouts* `.wh.*` y modo `KERNELIA_FAKE_ROOT`.
-6. **Fase 6 — Repositorios de paquetes (`apk` / `pacman` / `apt`) sobre capas COW** 🟡 Lista para pruebas en dispositivo: probar `apk update` y `apk add` desde la **Terminal** sobre cartuchos clonados.
-7. **Fase 7 — Soporte gráfico opcional (Wayland / Xwayland / Termux-X11)** 🔜 Futuro.
+5. **Fase 5 — Virtualización VFS COW en tiempo real + encadenamiento de subprocesos `execve` (`kexec_vfs.c`)** ✅ Verificada en hardware (`3.21.10 | apk-tools 2.14.13 | KERNELIA_ALPINE_PT_INTERP_OK`).
+6. **Fase 6 — Repositorios de paquetes (`apk` / `pacman` / `apt`) sobre capas COW** ✅ Completada: centro de paquetes por pestañas (**Instalados**, **Catálogo**, **Repositorios**), lector `APKINDEX.*.tar.gz`, seguimiento `/etc/apk/world`, perfiles rápidos, selector de *mirrors* y canales, detección multi-ecosistema y suite automatizada.
+7. **Fase 7 — Capa `glibc` parcheada (`libc.so.6` / `ld-linux-aarch64`) y compatibilidad multi-distro sin `chroot`** 🟡 En desarrollo: infraestructura multiarch y fallbacks `clone3`/`fchmodat2`/`pkey_*` en `libkexec.so` + detección de sabor `libc` (`musl`/`glibc`) + parches y script cruzado GNU en [`docs/FASE7_GLIBC_PARCHEADA.md`](docs/FASE7_GLIBC_PARCHEADA.md). Pendiente validación empírica en dispositivo con rootfs Debian/Ubuntu/Arch ARM64.
+8. **Fase 8 — Soporte gráfico opcional (Wayland / Xwayland / Termux-X11)** 🔜 Futuro.
 
-Para más detalles técnicos de cada capa y los resultados exactos del dispositivo, consulta [`docs/ARQUITECTURA_Y_PROGRESO.md`](docs/ARQUITECTURA_Y_PROGRESO.md).
+Para más detalles técnicos de cada capa y la hoja de ruta extendida, consulta [`docs/ARQUITECTURA_Y_PROGRESO.md`](docs/ARQUITECTURA_Y_PROGRESO.md) y [`docs/FASE7_GLIBC_PARCHEADA.md`](docs/FASE7_GLIBC_PARCHEADA.md).

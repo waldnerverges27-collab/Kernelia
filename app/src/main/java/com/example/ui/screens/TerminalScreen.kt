@@ -25,8 +25,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.BugReport
 import androidx.compose.material.icons.filled.ClearAll
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Inventory2
@@ -34,6 +36,7 @@ import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -91,6 +94,9 @@ fun TerminalScreen(
   modifier: Modifier = Modifier,
   onZoomOut: () -> Unit = {},
   onZoomIn: () -> Unit = {},
+  onNewTab: () -> Unit = {},
+  onSelectTab: (String) -> Unit = {},
+  onCloseTab: (String) -> Unit = {},
 ) {
   val clipboardManager = LocalClipboardManager.current
   val keyboardController = LocalSoftwareKeyboardController.current
@@ -170,6 +176,54 @@ fun TerminalScreen(
     modifier = modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp),
     verticalArrangement = Arrangement.spacedBy(8.dp),
   ) {
+    // Session Tabs Strip (Multi-PTY concurrency)
+    Row(
+      modifier = Modifier
+        .fillMaxWidth()
+        .horizontalScroll(rememberScrollState()),
+      horizontalArrangement = Arrangement.spacedBy(6.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      terminalState.sessions.forEach { tab ->
+        val selected = tab.sessionId == terminalState.activeSessionId
+        val statusDot = if (tab.isRunning) "● " else "○ "
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+          FilterChip(
+            selected = selected,
+            onClick = { onSelectTab(tab.sessionId) },
+            label = { Text("$statusDot${tab.title}", style = MaterialTheme.typography.labelSmall) },
+            modifier = Modifier.heightIn(min = 48.dp).testTag("terminal_tab_${tab.sessionId}"),
+          )
+          if (selected && terminalState.sessions.size > 1) {
+            IconButton(
+              onClick = { onCloseTab(tab.sessionId) },
+              modifier = Modifier.testTag("terminal_close_tab_${tab.sessionId}"),
+            ) {
+              Icon(
+                Icons.Filled.Close,
+                contentDescription = "Cerrar sesión ${tab.title}",
+                modifier = Modifier.size(18.dp),
+              )
+            }
+          }
+        }
+      }
+      AssistChip(
+        onClick = {
+          onNewTab()
+          focusTerminalKeyboard(showIme = true)
+        },
+        leadingIcon = {
+          Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+        },
+        label = { Text("Nueva", style = MaterialTheme.typography.labelSmall) },
+        modifier = Modifier.heightIn(min = 48.dp).testTag("terminal_new_tab_button"),
+      )
+    }
+
     // Top Session Bar
     Surface(
       shape = RoundedCornerShape(14.dp),

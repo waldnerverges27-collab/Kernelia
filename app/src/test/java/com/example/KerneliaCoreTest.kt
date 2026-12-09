@@ -1,6 +1,7 @@
 package com.example
 
 import com.example.cartridge.AlpineRootfsInstaller
+import com.example.cartridge.CartridgeArchive
 import com.example.cartridge.CartridgeRepository
 import com.example.cartridge.CowLayerOrigin
 import com.example.cartridge.VirtualReadResult
@@ -394,21 +395,32 @@ class KerneliaCoreTest {
       val baseDb = """
         P:busybox
         V:1.37.0-r12
+        o:busybox
+        L:GPL-2.0-only
+        U:https://busybox.net/
+        D:so:libc.musl-aarch64.so.1
         T:Size optimized toolbox of many common UNIX utilities
         I:942080
 
       """.trimIndent() + "\n"
-      repo.writeFile(repo.listCartridges().first(), "/lib/apk/db/installed", baseDb)
+      val base = repo.listCartridges().first()
+      repo.writeFile(base, "/lib/apk/db/installed", baseDb)
+      repo.writeFile(base, "/etc/apk/world", "alpine-baselayout\nbusybox\n")
 
       val clone = repo.cloneBase("pkg-clon")
       val cloneDb = baseDb + """
         P:nano
         V:8.2-r0
+        o:nano
+        L:GPL-3.0-or-later
+        U:https://www.nano-editor.org/
+        D:ncurses-terminfo-base so:libc.musl-aarch64.so.1
         T:Enhanced clone of the Pico text editor
         I:286720
 
       """.trimIndent() + "\n"
       repo.writeFile(clone, "/lib/apk/db/installed", cloneDb)
+      repo.writeFile(clone, "/etc/apk/world", "alpine-baselayout\nbusybox\nnano>=8.0\n")
 
       val clonePkgs = repo.listInstalledPackages(clone)
       assertEquals(2, clonePkgs.size)
@@ -417,13 +429,18 @@ class KerneliaCoreTest {
       assertTrue(nano.addedInClone)
       assertFalse(busybox.addedInClone)
       assertEquals("8.2-r0", nano.version)
+      assertEquals("GPL-3.0-or-later", nano.license)
+      assertEquals("https://www.nano-editor.org/", nano.url)
+      assertEquals(listOf("ncurses-terminfo-base", "so:libc.musl-aarch64.so.1"), nano.dependencies)
+      assertTrue(nano.isExplicit)
+      assertTrue(busybox.isExplicit)
     } finally {
       tempRoot.deleteRecursively()
     }
   }
 
   @Test
-  fun alpinePackageParser_togglesCommunityRepoIsolatedInClone() {
+  fun alpinePackageParser_togglesCommunityTestingMirrorsAndReadsApkIndex() {
     val tempRoot = Files.createTempDirectory("kernelia_repo_test").toFile()
     try {
       val repo = CartridgeRepository(baseDir = tempRoot)
@@ -440,12 +457,143 @@ class KerneliaCoreTest {
         repo.readApkRepositories(clone),
         enable = true,
       )
-      repo.saveApkRepositories(clone, enabled)
-      assertTrue(com.example.cartridge.AlpinePackageParser.isCommunityRepoEnabled(repo.readApkRepositories(clone)))
+      val withTesting = com.example.cartridge.AlpinePackageParser.toggleEdgeTestingRepo(enabled, enable = true)
+      val switchedMirror = com.example.cartridge.AlpinePackageParser.setApkMirror(
+        withTesting,
+        "https://mirrors.edge.kernel.org/alpine",
+      )
+      repo.saveApkRepositories(clone, switchedMirror)
+
+      val cloneRepos = repo.readApkRepositories(clone)
+      assertTrue(com.example.cartridge.AlpinePackageParser.isCommunityRepoEnabled(cloneRepos))
+      assertTrue(com.example.cartridge.AlpinePackageParser.isEdgeTestingRepoEnabled(cloneRepos))
+      assertEquals("mirrors.edge.kernel.org", com.example.cartridge.AlpinePackageParser.currentMirrorHost(cloneRepos))
       assertFalse(com.example.cartridge.AlpinePackageParser.isCommunityRepoEnabled(repo.readApkRepositories(base)))
 
-      val disabled = com.example.cartridge.AlpinePackageParser.toggleCommunityRepo(enabled, enable = false)
-      assertFalse(com.example.cartridge.AlpinePackageParser.isCommunityRepoEnabled(disabled))
+      // Seed compressed APKINDEX.*.tar.gz in clone's /var/cache/apk and verify catalog parsing + cache clear
+      val indexText = """
+        P:ripgrep
+        V:14.1.1-r0
+        o:ripgrep
+        L:MIT
+        T:Line-oriented search tool that recursively searches your current directory
+        I:1843200
+
+        P:jq
+        V:1.7.1-r0
+        o:jq
+        L:MIT
+        T:Lightweight command-line JSON processor
+        I:311296
+
+      """.trimIndent() + "\n"
+      repo.writeBytes(clone, "/var/cache/apk/APKINDEX.abc123.tar.gz", buildApkIndexTarGz(indexText))
+      val catalog = repo.listCachedCatalogPackages(clone)
+      assertEquals(listOf("jq", "ripgrep"), catalog.map { it.name })
+      assertEquals("14.1.1-r0", catalog.first { it.name == "ripgrep" }.version)
+
+      val removed = repo.clearApkCache(clone)
+      assertEquals(1, removed)
+      assertTrue(repo.listCachedCatalogPackages(clone).isEmpty())
+    } finally {
+      tempRoot.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun packageRepository_supportsAptAndPacmanEcosystemsInCustomRootfs() {
+    val tempRoot = Files.createTempDirectory("kernelia_multi_distro_test").toFile()
+    try {
+      val repo = CartridgeRepository(baseDir = tempRoot)
+      val base = repo.ensureBaseAssembled()
+
+      // Debian / Ubuntu dpkg/apt clone
+      val debClone = repo.cloneBase("debian-arm64")
+      repo.writeFile(
+        debClone,
+        "/etc/apt/sources.list",
+        "deb http://ports.ubuntu.com/ubuntu-ports noble main universe\n",
+      )
+      repo.writeFile(
+        debClone,
+        "/var/lib/dpkg/status",
+        """
+          Package: curl
+          Status: install ok installed
+          Installed-Size: 420
+          Version: 8.5.0-2ubuntu10
+          Depends: libc6, libcurl4t64
+          Homepage: https://curl.se/
+          Description: command line tool for transferring data with URL syntax
+
+          Package: removed-pkg
+          Status: deinstall ok config-files
+          Version: 1.0
+
+        """.trimIndent(),
+      )
+      assertEquals(com.example.cartridge.PackageEcosystem.APT, repo.detectPackageEcosystem(debClone))
+      val debPkgs = repo.listInstalledPackages(debClone)
+      assertEquals(1, debPkgs.size)
+      assertEquals("curl", debPkgs.first().name)
+      assertEquals(420L * 1024L, debPkgs.first().installedSizeBytes)
+      assertTrue(debPkgs.first().addedInClone)
+
+      // Arch Linux pacman clone
+      val archClone = repo.cloneBase("arch-arm64")
+      repo.writeFile(archClone, "/etc/pacman.d/mirrorlist", "Server = http://mirror.archlinuxarm.org/aarch64/\$repo\n")
+      repo.writeFile(
+        archClone,
+        "/var/lib/pacman/local/neovim-0.10.2-1/desc",
+        """
+          %NAME%
+          neovim
+
+          %VERSION%
+          0.10.2-1
+
+          %DESC%
+          Fork of Vim aiming to improve user experience
+
+          %URL%
+          https://neovim.io
+
+          %SIZE%
+          25165824
+
+          %LICENSE%
+          Apache-2.0
+
+          %REASON%
+          0
+
+          %DEPENDS%
+          luajit
+          libuv
+        """.trimIndent(),
+      )
+      assertEquals(com.example.cartridge.PackageEcosystem.PACMAN, repo.detectPackageEcosystem(archClone))
+      val archPkgs = repo.listInstalledPackages(archClone)
+      assertEquals(1, archPkgs.size)
+      assertEquals("neovim", archPkgs.first().name)
+      assertEquals("0.10.2-1", archPkgs.first().version)
+      assertTrue(archPkgs.first().isExplicit)
+      assertEquals(com.example.cartridge.PackageEcosystem.NONE, repo.detectPackageEcosystem(base))
+      repo.saveApkRepositories(base, "https://dl-cdn.alpinelinux.org/alpine/v3.21/main\n")
+      assertEquals(com.example.cartridge.PackageEcosystem.APK, repo.detectPackageEcosystem(base))
+
+      // LibcFlavor detection across musl / glibc / glibc+kpatch (Fase 7)
+      assertEquals(com.example.cartridge.LibcFlavor.NONE, repo.detectLibcFlavor(base))
+      repo.writeBytes(base, "/lib/ld-musl-aarch64.so.1", Arm64ElfBuilder.buildHelloWorldElf())
+      assertEquals(com.example.cartridge.LibcFlavor.MUSL, repo.detectLibcFlavor(base))
+
+      repo.writeBytes(debClone, "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1", Arm64ElfBuilder.buildHelloWorldElf())
+      assertEquals(com.example.cartridge.LibcFlavor.GLIBC, repo.detectLibcFlavor(debClone))
+
+      repo.writeBytes(archClone, "/lib/ld-linux-aarch64.so.1", Arm64ElfBuilder.buildHelloWorldElf())
+      repo.writeBytes(archClone, "/lib/libkpatch_glibc.so", Arm64ElfBuilder.buildHelloWorldElf())
+      assertEquals(com.example.cartridge.LibcFlavor.GLIBC_PATCHED, repo.detectLibcFlavor(archClone))
+      assertEquals(com.example.cartridge.LibcFlavor.MUSL, repo.detectLibcFlavor(base))
     } finally {
       tempRoot.deleteRecursively()
     }
@@ -679,10 +827,82 @@ class KerneliaCoreTest {
     }
   }
 
+  @Test
+  fun cartridgeArchive_exportsAndImportsClonePreservingWhiteoutsAndSymlinks() {
+    val tempRoot = Files.createTempDirectory("kernelia_archive_test").toFile()
+    try {
+      val repo = CartridgeRepository(baseDir = tempRoot)
+      repo.ensureBaseAssembled()
+      val sourceClone = repo.cloneBase("export-src")
+      val upperRoot = File(sourceClone.upperPath!!)
+
+      repo.writeFile(sourceClone, "/etc/hostname", "exported-host\n")
+      repo.writeBytes(sourceClone, "/root/run.sh", "#!/bin/sh\necho ok\n".toByteArray())
+      val longPath = "/opt/" + "nested_segment/".repeat(7) + "config.txt"
+      assertTrue(longPath.length > 100)
+      repo.writeFile(sourceClone, longPath, "pax-long-content\n")
+      repo.deleteEntry(sourceClone, "/root/bienvenida.txt")
+
+      val symPath = File(upperRoot, "root/latest_host").toPath()
+      symPath.parent?.toFile()?.mkdirs()
+      Files.createSymbolicLink(symPath, java.nio.file.Paths.get("/etc/hostname"))
+
+      // Internal VFS /proc cache file must never leak into COW stats or tar.gz backups
+      File(upperRoot, "proc").mkdirs()
+      File(upperRoot, "proc/.kexec_stat").writeText("cpu 100\n")
+      assertFalse(repo.listUpperChanges(sourceClone).any { it.virtualPath.contains(".kexec_") })
+
+      val archiveOut = ByteArrayOutputStream()
+      val exportStats = CartridgeArchive.exportLayerTarGz(upperRoot, archiveOut)
+      assertTrue(exportStats.filesWritten >= 3)
+      assertTrue(exportStats.symlinksWritten == 1)
+
+      val imported = CartridgeArchive.importCloneFromTarGz(
+        repository = repo,
+        rawName = "restored-clone",
+        inputStream = ByteArrayInputStream(archiveOut.toByteArray()),
+      )
+      assertFalse(imported.cartridge.isBase)
+      val importedUpper = File(imported.cartridge.upperPath!!)
+
+      val hostRes = repo.readMergedFile(imported.cartridge, "/etc/hostname") as VirtualReadResult.Text
+      assertEquals("exported-host\n", hostRes.content)
+      assertTrue(File(importedUpper, "root/run.sh").canExecute())
+      val longRes = repo.readMergedFile(imported.cartridge, longPath) as VirtualReadResult.Text
+      assertEquals("pax-long-content\n", longRes.content)
+      assertTrue(repo.readMergedFile(imported.cartridge, "/root/bienvenida.txt") is VirtualReadResult.BinaryOrError)
+      assertEquals("hostname", File(importedUpper, "root/latest_host").let {
+        Files.readSymbolicLink(it.toPath()).toString().substringAfterLast('/')
+      })
+      assertFalse(File(importedUpper, "proc/.kexec_stat").exists())
+    } finally {
+      tempRoot.deleteRecursively()
+    }
+  }
+
   private fun buildMinimalTestTarGzWithResolv(): ByteArray {
     val tarOut = ByteArrayOutputStream()
     val content = "# empty\n".toByteArray()
     tarOut.write(createTarHeader(name = "etc/resolv.conf", mode = 420, size = content.size.toLong(), typeFlag = '0'))
+    tarOut.write(content)
+    val pad = (512 - (content.size % 512)) % 512
+    if (pad > 0) tarOut.write(ByteArray(pad))
+    tarOut.write(ByteArray(1024))
+    val gzOut = ByteArrayOutputStream()
+    GZIPOutputStream(gzOut).use { it.write(tarOut.toByteArray()) }
+    return gzOut.toByteArray()
+  }
+
+  private fun buildApkIndexTarGz(indexText: String): ByteArray {
+    val tarOut = ByteArrayOutputStream()
+    val descBytes = "v3.21.0\n".toByteArray()
+    tarOut.write(createTarHeader(name = "DESCRIPTION", mode = 420, size = descBytes.size.toLong(), typeFlag = '0'))
+    tarOut.write(descBytes)
+    val descPad = (512 - (descBytes.size % 512)) % 512
+    if (descPad > 0) tarOut.write(ByteArray(descPad))
+
+    val content = indexText.toByteArray()
+    tarOut.write(createTarHeader(name = "APKINDEX", mode = 420, size = content.size.toLong(), typeFlag = '0'))
     tarOut.write(content)
     val pad = (512 - (content.size % 512)) % 512
     if (pad > 0) tarOut.write(ByteArray(pad))

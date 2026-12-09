@@ -49,6 +49,7 @@ typedef struct {
   unsigned long long getcwd_buf;
   unsigned long long getcwd_size;
   unsigned long long stat_buf;
+  unsigned long long uname_buf;
   unsigned long long uid_ptrs[3];
   int seq;
   int cur_idx;
@@ -72,6 +73,8 @@ typedef struct {
   char raw_lower_dir[512];
   char raw_upper_dir[512];
   char raw_root_dir[512];
+  char virtual_hostname[65];
+  int hostname_overridden;
   int has_cow;
   int has_vfs;
   int fake_root;

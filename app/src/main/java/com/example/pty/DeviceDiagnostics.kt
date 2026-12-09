@@ -234,6 +234,11 @@ object DeviceDiagnostics {
       fi
       echo "cow-test" > /tmp/k_cow_probe
       echo "clon-diag" > /etc/hostname
+      test "${'$'}(uname -n)" = "clon-diag"
+      grep -q '^cpu ' /proc/stat
+      grep -q '^MemTotal:' /proc/meminfo
+      grep -qi 'processor' /proc/cpuinfo
+      test -r /proc/uptime
       mkdir -p /tmp/k_rmdir_test && echo x > /tmp/k_rmdir_test/f && rm -rf /tmp/k_rmdir_test
       mkdir -p /etc/apk_opq_test && touch /etc/apk_opq_test/a && rm -rf /etc/apk_opq_test && mkdir -p /etc/apk_opq_test
       ! ls -a /etc/apk_opq_test | grep -q '\.wh\.'
@@ -242,6 +247,7 @@ object DeviceDiagnostics {
       chroot / true
       rm -f /etc/hosts
       apk --version >/dev/null
+      apk info busybox >/dev/null 2>&1 || true
       test -f /etc/apk/repositories
       test -f /etc/resolv.conf
       echo "KERNELIA_COW_APK_READY_OK"

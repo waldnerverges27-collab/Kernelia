@@ -19,13 +19,17 @@
 #include <sys/ptrace.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 _Static_assert(offsetof(struct stat, st_uid) == 24, "aarch64 stat st_uid offset");
 _Static_assert(offsetof(struct stat, st_gid) == 28, "aarch64 stat st_gid offset");
 _Static_assert(offsetof(struct statx, stx_uid) == 20, "aarch64 statx stx_uid offset");
 _Static_assert(offsetof(struct statx, stx_gid) == 24, "aarch64 statx stx_gid offset");
+_Static_assert(offsetof(struct utsname, nodename) == 65, "aarch64 utsname nodename offset");
+_Static_assert(sizeof(((struct utsname *)0)->nodename) == 65, "aarch64 utsname nodename size");
 
 #ifndef NT_PRSTATUS
 #define NT_PRSTATUS 1
@@ -84,8 +88,20 @@ _Static_assert(offsetof(struct statx, stx_gid) == 24, "aarch64 statx stx_gid off
 #ifndef __NR_openat2
 #define __NR_openat2 437
 #endif
+#ifndef __NR_clone3
+#define __NR_clone3 435
+#endif
 #ifndef __NR_fchmodat2
 #define __NR_fchmodat2 452
+#endif
+#ifndef __NR_pkey_mprotect
+#define __NR_pkey_mprotect 288
+#endif
+#ifndef __NR_pkey_alloc
+#define __NR_pkey_alloc 289
+#endif
+#ifndef __NR_pkey_free
+#define __NR_pkey_free 290
 #endif
 #ifndef RENAME_NOREPLACE
 #define RENAME_NOREPLACE (1U << 0)
@@ -902,7 +918,8 @@ static void redirect_to_emulated_getpid(pid_t pid, TracedProc *proc, long long r
 }
 
 static int should_emulate_seccomp_syscall(unsigned long long nr, const struct user_pt_regs *regs,
-                                          long long *out_ret, const KexecSupervisorConfig *cfg) {
+                                          long long *out_ret, KexecSupervisorConfig *cfg,
+                                          pid_t pid, const TracedProc *proc) {
   switch (nr) {
     case __NR_fchownat:
     case __NR_fchown:
@@ -925,8 +942,31 @@ static int should_emulate_seccomp_syscall(unsigned long long nr, const struct us
       *out_ret = (cfg->fake_root || arg0 == cfg->host_uid || arg0 == (uid_t)-1) ? 0 : -EPERM;
       return 1;
     }
+    case __NR_sethostname: {
+      if (!cfg->fake_root) {
+        *out_ret = -EPERM;
+        return 1;
+      }
+      size_t len = (size_t)regs->regs[1];
+      if (len > 64) {
+        *out_ret = -EINVAL;
+        return 1;
+      }
+      if (proc && proc->in_guest) {
+        char buf[65];
+        memset(buf, 0, sizeof(buf));
+        if (len > 0 && ptrace_read_bytes(pid, (uintptr_t)regs->regs[0], buf, len) != 0) {
+          *out_ret = -EFAULT;
+          return 1;
+        }
+        buf[len] = '\0';
+        snprintf(cfg->virtual_hostname, sizeof(cfg->virtual_hostname), "%s", buf);
+        cfg->hostname_overridden = 1;
+      }
+      *out_ret = 0;
+      return 1;
+    }
     case __NR_syslog:
-    case __NR_sethostname:
     case __NR_setdomainname:
       *out_ret = cfg->fake_root ? 0 : -EPERM;
       return 1;
@@ -950,7 +990,12 @@ static int should_emulate_seccomp_syscall(unsigned long long nr, const struct us
       }
       return 0;
     case __NR_openat2:
+    case __NR_clone3:
+    case __NR_fchmodat2:
     case __NR_rseq:
+    case __NR_pkey_mprotect:
+    case __NR_pkey_alloc:
+    case __NR_pkey_free:
 #ifdef __NR_unshare
     case __NR_unshare:
 #endif
@@ -1501,6 +1546,144 @@ static int handle_getdents64(const KexecSupervisorConfig *cfg, TracedProc *procs
   return 1;
 }
 
+static void resolve_virtual_hostname(const KexecSupervisorConfig *cfg, char *out, size_t out_sz) {
+  if (!out || out_sz == 0) return;
+  if (cfg->hostname_overridden && cfg->virtual_hostname[0] != '\0') {
+    snprintf(out, out_sz, "%s", cfg->virtual_hostname);
+    return;
+  }
+  if (cfg->has_vfs) {
+    VfsResolution res;
+    if (resolve_virtual_cow(cfg, "/etc/hostname", 1, &res) == 0 && res.exists && !res.is_dir) {
+      int fd = open(res.phys_path, O_RDONLY | O_CLOEXEC);
+      if (fd >= 0) {
+        char buf[65];
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n > 0) {
+          buf[n] = '\0';
+          char *start = buf;
+          while (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n') start++;
+          size_t slen = strlen(start);
+          while (slen > 0 && (start[slen - 1] == ' ' || start[slen - 1] == '\t' ||
+                              start[slen - 1] == '\r' || start[slen - 1] == '\n')) {
+            start[--slen] = '\0';
+          }
+          if (slen > 0) {
+            snprintf(out, out_sz, "%s", start);
+            return;
+          }
+        }
+      }
+    }
+  }
+  if (cfg->virtual_hostname[0] != '\0') {
+    snprintf(out, out_sz, "%s", cfg->virtual_hostname);
+  } else {
+    snprintf(out, out_sz, "kernelia");
+  }
+}
+
+static int synthesize_proc_fallback(const KexecSupervisorConfig *cfg, pid_t pid, const char *vpath,
+                                    char *out_phys, size_t out_sz) {
+  if (!cfg->has_vfs || !vpath) return 0;
+  const char *fname = NULL;
+  if (strcmp(vpath, "/proc/stat") == 0) fname = ".kexec_stat";
+  else if (strcmp(vpath, "/proc/uptime") == 0) fname = ".kexec_uptime";
+  else if (strcmp(vpath, "/proc/loadavg") == 0) fname = ".kexec_loadavg";
+  else if (strcmp(vpath, "/proc/version") == 0) fname = ".kexec_version";
+  else if (strcmp(vpath, "/proc/meminfo") == 0) fname = ".kexec_meminfo";
+  else if (strcmp(vpath, "/proc/cpuinfo") == 0) fname = ".kexec_cpuinfo";
+  else return 0;
+
+  const char *write_root = (cfg->has_cow && cfg->upper_dir[0] != '\0')
+                               ? cfg->upper_dir
+                               : (cfg->lower_dir[0] != '\0' ? cfg->lower_dir : cfg->root_dir);
+  if (!write_root || write_root[0] == '\0') return 0;
+
+  char proc_dir[512];
+  snprintf(proc_dir, sizeof(proc_dir), "%s/proc", write_root);
+  if (mkdir_p_mode(proc_dir, 0755) != 0) return 0;
+
+  snprintf(out_phys, out_sz, "%s/%s", proc_dir, fname);
+  int fd = open(out_phys, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0444);
+  if (fd < 0) return 0;
+
+  char content[8192];
+  int len = 0;
+  if (strcmp(vpath, "/proc/stat") == 0) {
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+    if (ncpu > 64) ncpu = 64;
+    len = snprintf(content, sizeof(content), "cpu  %ld 0 %ld %ld 0 0 0 0 0 0\n",
+                   ncpu * 100, ncpu * 50, ncpu * 10000);
+    for (long i = 0; i < ncpu && len < (int)sizeof(content) - 128; i++) {
+      len += snprintf(content + len, sizeof(content) - (size_t)len,
+                      "cpu%ld 100 0 50 10000 0 0 0 0 0 0\n", i);
+    }
+    len += snprintf(content + len, sizeof(content) - (size_t)len,
+                    "intr 1000\nctxt 5000\nbtime 1700000000\nprocesses 256\n"
+                    "procs_running 1\nprocs_blocked 0\n"
+                    "softirq 100 0 50 0 0 0 0 0 0 0 50\n");
+  } else if (strcmp(vpath, "/proc/uptime") == 0) {
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+#ifdef CLOCK_BOOTTIME
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0)
+#endif
+      clock_gettime(CLOCK_MONOTONIC, &ts);
+    double up = (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+    if (up < 1.0) up = 1.0;
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+    len = snprintf(content, sizeof(content), "%.2f %.2f\n", up, up * 0.75 * (double)ncpu);
+  } else if (strcmp(vpath, "/proc/loadavg") == 0) {
+    len = snprintf(content, sizeof(content), "0.15 0.12 0.10 1/64 %d\n", (int)pid);
+  } else if (strcmp(vpath, "/proc/meminfo") == 0) {
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long av_pages = sysconf(_SC_AVPHYS_PAGES);
+    long psize = sysconf(_SC_PAGESIZE);
+    if (psize <= 0) psize = 4096;
+    unsigned long long total_kb = (pages > 0) ? ((unsigned long long)pages * (unsigned long long)psize) / 1024ULL : (8ULL * 1024ULL * 1024ULL);
+    unsigned long long free_kb = (av_pages > 0) ? ((unsigned long long)av_pages * (unsigned long long)psize) / 1024ULL : (total_kb / 2ULL);
+    unsigned long long avail_kb = free_kb + (total_kb / 8ULL);
+    if (avail_kb > total_kb) avail_kb = total_kb;
+    len = snprintf(content, sizeof(content),
+                   "MemTotal:       %8llu kB\nMemFree:        %8llu kB\nMemAvailable:   %8llu kB\n"
+                   "Buffers:          131072 kB\nCached:           524288 kB\n"
+                   "SwapTotal:             0 kB\nSwapFree:              0 kB\n",
+                   total_kb, free_kb, avail_kb);
+  } else if (strcmp(vpath, "/proc/cpuinfo") == 0) {
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    if (ncpu < 1) ncpu = 1;
+    if (ncpu > 32) ncpu = 32;
+    for (long i = 0; i < ncpu && len < (int)sizeof(content) - 192; i++) {
+      len += snprintf(content + len, sizeof(content) - (size_t)len,
+                      "processor\t: %ld\nBogoMIPS\t: 38.40\n"
+                      "Features\t: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics\n"
+                      "CPU architecture: 8\n\n",
+                      i);
+    }
+  } else {
+    struct utsname u;
+    if (uname(&u) == 0) {
+      len = snprintf(content, sizeof(content), "Linux version %s (%s) (%s)\n",
+                     u.release, u.machine, u.version);
+    } else {
+      len = snprintf(content, sizeof(content),
+                     "Linux version 6.1.0-kernelia (aarch64) #1 SMP PREEMPT\n");
+    }
+  }
+
+  if (len > 0) {
+    size_t wlen = (size_t)(len < (int)sizeof(content) ? len : (int)sizeof(content) - 1);
+    ssize_t unused = write(fd, content, wlen);
+    (void)unused;
+  }
+  close(fd);
+  return 1;
+}
+
 static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedProc *procs,
                                        TracedProc *proc, pid_t pid, struct user_pt_regs *regs) {
   unsigned long long nr = regs->regs[8];
@@ -1535,6 +1718,29 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
     case __NR_close:
       invalidate_fd_cache_tgid(procs, proc, (int)(long)regs->regs[0]);
       return;
+
+#ifdef __NR_close_range
+    case __NR_close_range: {
+      unsigned int first_fd = (unsigned int)regs->regs[0];
+      unsigned int last_fd = (unsigned int)regs->regs[1];
+      pid_t tgid = proc->tgid > 0 ? proc->tgid : proc->pid;
+      for (int p = 0; p < KEXEC_MAX_TRACED_PROCS; p++) {
+        if (!procs[p].active) continue;
+        pid_t ptgid = procs[p].tgid > 0 ? procs[p].tgid : procs[p].pid;
+        if (ptgid != tgid && procs[p].pid != proc->pid) continue;
+        for (int i = 0; i < KEXEC_MAX_DIR_CACHE; i++) {
+          if (procs[p].dir_cache[i].in_use) {
+            unsigned int cfd = (unsigned int)procs[p].dir_cache[i].fd;
+            if (cfd >= first_fd && cfd <= last_fd) {
+              free(procs[p].dir_cache[i].items);
+              memset(&procs[p].dir_cache[i], 0, sizeof(procs[p].dir_cache[i]));
+            }
+          }
+        }
+      }
+      return;
+    }
+#endif
 
     case __NR_dup3:
       invalidate_fd_cache_tgid(procs, proc, (int)(long)regs->regs[1]);
@@ -1578,6 +1784,10 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
       proc->getcwd_size = regs->regs[1];
       return;
 
+    case __NR_uname:
+      proc->uname_buf = regs->regs[0];
+      return;
+
     case __NR_getresuid:
     case __NR_getresgid:
       proc->uid_ptrs[0] = regs->regs[0];
@@ -1597,6 +1807,18 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
         return;
       }
       if (res.is_host) {
+        char proc_fallback[512];
+        int acc_host = flags & O_ACCMODE;
+        if (acc_host == O_RDONLY && access(res.phys_path, R_OK) != 0 &&
+            synthesize_proc_fallback(cfg, pid, res.clean_vpath, proc_fallback,
+                                     sizeof(proc_fallback))) {
+          uintptr_t sc = write_scratch_str(pid, regs->sp, 2048, proc_fallback);
+          if (sc) {
+            save_and_rewrite_path_arg(proc, regs, 1, 0, sc);
+            regs_dirty = 1;
+          }
+          break;
+        }
         if (strcmp(raw, res.phys_path) != 0) {
           uintptr_t sc = write_scratch_str(pid, regs->sp, 2048, res.phys_path);
           if (sc) {
@@ -2298,9 +2520,16 @@ static void handle_guest_syscall_exit(const KexecSupervisorConfig *cfg, TracedPr
           ptrace_write_bytes(pid, (uintptr_t)proc->uid_ptrs[i], &zero_id, sizeof(zero_id));
         }
       }
+    } else if (nr == __NR_uname && (long long)regs->regs[0] == 0 && proc->uname_buf != 0) {
+      char node[65];
+      memset(node, 0, sizeof(node));
+      resolve_virtual_hostname(cfg, node, sizeof(node));
+      ptrace_write_bytes(pid, (uintptr_t)proc->uname_buf + offsetof(struct utsname, nodename),
+                         node, sizeof(node));
     }
   }
   proc->stat_buf = 0;
+  proc->uname_buf = 0;
   proc->uid_ptrs[0] = 0;
   proc->uid_ptrs[1] = 0;
   proc->uid_ptrs[2] = 0;
@@ -2333,7 +2562,14 @@ int kexec_resolve_cow_host_path(const char *lower, const char *upper, const char
   return -1;
 }
 
-int kexec_run_ptrace_supervisor(pid_t main_child, const KexecSupervisorConfig *cfg) {
+int kexec_run_ptrace_supervisor(pid_t main_child, const KexecSupervisorConfig *in_cfg) {
+  KexecSupervisorConfig runtime_cfg = *in_cfg;
+  if (runtime_cfg.virtual_hostname[0] == '\0') {
+    resolve_virtual_hostname(&runtime_cfg, runtime_cfg.virtual_hostname,
+                             sizeof(runtime_cfg.virtual_hostname));
+  }
+  const KexecSupervisorConfig *cfg = &runtime_cfg;
+
   int status = 0;
   if (waitpid(main_child, &status, 0) < 0) {
     if (cfg->trace_errors) {
@@ -2429,13 +2665,14 @@ int kexec_run_ptrace_supervisor(pid_t main_child, const KexecSupervisorConfig *c
             proc->restore_mask = 0;
 
             long long emu_ret = 0;
-            if (should_emulate_seccomp_syscall(regs.regs[8], &regs, &emu_ret, cfg)) {
+            if (should_emulate_seccomp_syscall(regs.regs[8], &regs, &emu_ret, &runtime_cfg, pid,
+                                               proc)) {
               redirect_to_emulated_getpid(pid, proc, emu_ret);
             } else {
-              handle_guest_syscall_entry(cfg, procs, proc, pid, &regs);
+              handle_guest_syscall_entry(&runtime_cfg, procs, proc, pid, &regs);
             }
           } else {
-            handle_guest_syscall_exit(cfg, proc, pid, &regs);
+            handle_guest_syscall_exit(&runtime_cfg, proc, pid, &regs);
             proc->ring[proc->cur_idx].ret = (long long)regs.regs[0];
             proc->ring[proc->cur_idx].completed = 1;
             proc->in_syscall = 0;

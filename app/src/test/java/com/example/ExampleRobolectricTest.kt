@@ -57,11 +57,15 @@ class ExampleRobolectricTest {
     }
     composeTestRule.waitForIdle()
 
-    // Alpine card and Base cartridge are shown
+    // Alpine card, Import button, Export button, and Base cartridge are shown
     composeTestRule.onNodeWithTag("install_alpine_button").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("cartridges_list")
+      .performScrollToNode(hasTestTag("import_cartridge_button"))
+    composeTestRule.onNodeWithTag("import_cartridge_button").assertIsDisplayed()
     composeTestRule.onNodeWithTag("cartridges_list")
       .performScrollToNode(hasTestTag("cartridge_card_base-0.1.0"))
     composeTestRule.onNodeWithTag("cartridge_card_base-0.1.0").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("export_cartridge_base-0.1.0").assertIsDisplayed()
 
     // Clone a new COW cartridge via UI
     composeTestRule.onNodeWithTag("clone_cartridge_fab").performClick()
@@ -99,6 +103,7 @@ class ExampleRobolectricTest {
     // Navigate to Terminal tab and start fake PTY session
     composeTestRule.onNodeWithTag("nav_terminal").performClick()
     composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("terminal_tab_tab-1").assertIsDisplayed()
     composeTestRule.onNodeWithTag("terminal_restart_button").performClick()
     composeTestRule.waitUntil(timeoutMillis = 3000) {
       ShadowLooper.idleMainLooper()
@@ -134,8 +139,108 @@ class ExampleRobolectricTest {
     composeTestRule.onNodeWithTag("close_packages_button").performClick()
     composeTestRule.waitForIdle()
 
-    assertTrue(fakeLauncher.launchedCount >= 1)
+    // Multi-session concurrent terminal tabs: open tab-2, send command, verify isolated buffers, close tab-2
+    composeTestRule.onNodeWithTag("terminal_new_tab_button").performScrollTo().performClick()
+    composeTestRule.waitUntil(timeoutMillis = 3000) {
+      ShadowLooper.idleMainLooper()
+      vm.uiState.value.terminal.activeSessionId == "tab-2" && vm.uiState.value.terminal.isRunning
+    }
+    composeTestRule.waitForIdle()
+    assertEquals(2, vm.uiState.value.terminal.sessions.size)
+    composeTestRule.onNodeWithTag("terminal_direct_input").performTextInput("tab2_only\n")
+    composeTestRule.waitUntil(timeoutMillis = 3000) {
+      ShadowLooper.idleMainLooper()
+      vm.uiState.value.terminal.snapshot.toPlainText().contains("tab2_only")
+    }
+    composeTestRule.onNodeWithTag("terminal_tab_tab-1").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    assertEquals("tab-1", vm.uiState.value.terminal.activeSessionId)
+    assertTrue(!vm.uiState.value.terminal.snapshot.toPlainText().contains("tab2_only"))
+    composeTestRule.onNodeWithTag("terminal_tab_tab-2").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    assertEquals("tab-2", vm.uiState.value.terminal.activeSessionId)
+    composeTestRule.onNodeWithTag("terminal_close_tab_tab-2").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(1, vm.uiState.value.terminal.sessions.size)
+    assertEquals("tab-1", vm.uiState.value.terminal.activeSessionId)
+
+    assertTrue(fakeLauncher.launchedCount >= 2)
     assertTrue(fakeLauncher.writtenPayloads.any { it.contains("echo ok") })
+    tempRoot.deleteRecursively()
+  }
+
+  @Test
+  fun cuj_packagesCenter_tabsCatalogAndRepos() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val tempRoot = File(app.filesDir, "robolectric_pkg_${System.nanoTime()}").apply { mkdirs() }
+    val repo = CartridgeRepository(baseDir = tempRoot)
+    val base = repo.ensureBaseAssembled()
+    repo.writeFile(
+      base,
+      "/etc/apk/repositories",
+      "https://dl-cdn.alpinelinux.org/alpine/v3.21/main\n#https://dl-cdn.alpinelinux.org/alpine/v3.21/community\n",
+    )
+    repo.writeFile(
+      base,
+      "/lib/apk/db/installed",
+      "P:busybox\nV:1.37.0-r12\nT:Toolbox CLI\nI:942080\n\n",
+    )
+    val clone = repo.cloneBase("pkg-lab")
+    repo.writeFile(
+      clone,
+      "/lib/apk/db/installed",
+      "P:busybox\nV:1.37.0-r12\nT:Toolbox CLI\nI:942080\n\nP:git\nV:2.47.2-r0\no:git\nL:GPL-2.0\nT:Version control\nI:4194304\n\n",
+    )
+    repo.writeFile(clone, "/etc/apk/world", "busybox\ngit\n")
+
+    val fakeLauncher = FakeShellLauncher()
+    val vm = KerneliaViewModel(app, repository = repo, launcher = fakeLauncher)
+
+    composeTestRule.setContent {
+      KerneliaApp(viewModel = vm)
+    }
+    composeTestRule.waitForIdle()
+
+    // Open Packages center for cloned cartridge
+    composeTestRule.onNodeWithTag("cartridges_list")
+      .performScrollToNode(hasTestTag("open_packages_pkg-lab"))
+    composeTestRule.onNodeWithTag("open_packages_pkg-lab").performClick()
+    composeTestRule.waitUntil(timeoutMillis = 3000) {
+      ShadowLooper.idleMainLooper()
+      vm.uiState.value.packages.installedPackages.size == 2
+    }
+    composeTestRule.waitForIdle()
+
+    // Installed tab: filter + expand package details
+    composeTestRule.onNodeWithTag("apk_filter_input").performTextReplacement("git")
+    composeTestRule.onNodeWithTag("apk_installed_list")
+      .performScrollToNode(hasTestTag("apk_pkg_git"))
+    composeTestRule.onNodeWithTag("apk_pkg_git").assertIsDisplayed().performClick()
+    composeTestRule.onNodeWithTag("apk_installed_list")
+      .performScrollToNode(hasTestTag("apk_reinstall_git"))
+    composeTestRule.onNodeWithTag("apk_reinstall_git").assertIsDisplayed()
+
+    // Catalog tab: inspect package input, bundles, and install button
+    composeTestRule.onNodeWithTag("packages_tab_catalog").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("apk_package_input").performTextReplacement("nano")
+    composeTestRule.onNodeWithTag("apk_install_button").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("apk_bundle_esenciales").assertIsDisplayed()
+
+    // Repositories tab: toggle community repo and verify isolated persistence in clone
+    composeTestRule.onNodeWithTag("packages_tab_repos").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("apk_community_chip").performClick()
+    composeTestRule.waitUntil(timeoutMillis = 3000) {
+      ShadowLooper.idleMainLooper()
+      vm.uiState.value.packages.communityRepoEnabled
+    }
+    assertTrue(vm.uiState.value.packages.communityRepoEnabled)
+    composeTestRule.onNodeWithTag("apk_update_button").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("apk_upgrade_button").assertIsDisplayed()
+
+    composeTestRule.onNodeWithTag("close_packages_button").performClick()
+    composeTestRule.waitForIdle()
     tempRoot.deleteRecursively()
   }
 }

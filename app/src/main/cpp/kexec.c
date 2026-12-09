@@ -472,12 +472,18 @@ static void build_cartridge_ld_library_path_cfg(const char *upper, const char *l
   out[0] = '\0';
 
   if (upper && upper[0] != '\0') {
-    snprintf(out + strlen(out), out_sz - strlen(out), "%s/lib:%s/usr/lib:", upper, upper);
+    snprintf(out + strlen(out), out_sz - strlen(out),
+             "%s/lib/aarch64-linux-gnu:%s/usr/lib/aarch64-linux-gnu:%s/lib64:%s/usr/lib64:%s/lib:%s/usr/lib:",
+             upper, upper, upper, upper, upper, upper);
   }
   if (lower && lower[0] != '\0') {
-    snprintf(out + strlen(out), out_sz - strlen(out), "%s/lib:%s/usr/lib:", lower, lower);
+    snprintf(out + strlen(out), out_sz - strlen(out),
+             "%s/lib/aarch64-linux-gnu:%s/usr/lib/aarch64-linux-gnu:%s/lib64:%s/usr/lib64:%s/lib:%s/usr/lib:",
+             lower, lower, lower, lower, lower, lower);
   } else if (root && root[0] != '\0') {
-    snprintf(out + strlen(out), out_sz - strlen(out), "%s/lib:%s/usr/lib:", root, root);
+    snprintf(out + strlen(out), out_sz - strlen(out),
+             "%s/lib/aarch64-linux-gnu:%s/usr/lib/aarch64-linux-gnu:%s/lib64:%s/usr/lib64:%s/lib:%s/usr/lib:",
+             root, root, root, root, root, root);
   }
   size_t len = strlen(out);
   if (len > 0 && out[len - 1] == ':') out[len - 1] = '\0';
@@ -596,7 +602,13 @@ int main(int argc, char **argv, char **envp) {
 
   sp -= 16;
   uint8_t *rand_bytes = (uint8_t *)sp;
-  for (int i = 0; i < 16; i++) rand_bytes[i] = (uint8_t)(0xA5 ^ (i * 17));
+  for (int i = 0; i < 16; i++) rand_bytes[i] = (uint8_t)(0xA5 ^ (i * 17) ^ (uint8_t)getpid());
+  int urand_fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  if (urand_fd >= 0) {
+    ssize_t rn = read(urand_fd, rand_bytes, 16);
+    (void)rn;
+    close(urand_fd);
+  }
 
   char virtual_exe[512];
   if (explicit_vpath && explicit_vpath[0] != '\0') {
@@ -610,9 +622,10 @@ int main(int argc, char **argv, char **envp) {
   char *execfn_ptr = (char *)sp;
   memcpy(execfn_ptr, virtual_exe, execfn_len);
 
-  char ld_path_val[1024];
+  char ld_path_val[2048];
   if (has_vfs && !disable_ptrace) {
-    snprintf(ld_path_val, sizeof(ld_path_val), "/lib:/usr/lib:/usr/local/lib");
+    snprintf(ld_path_val, sizeof(ld_path_val),
+             "/lib/aarch64-linux-gnu:/usr/lib/aarch64-linux-gnu:/lib64:/usr/lib64:/lib:/usr/lib:/usr/local/lib");
   } else {
     build_cartridge_ld_library_path_cfg(env_upper, env_lower, env_root,
                                         ld_path_val, sizeof(ld_path_val));
@@ -626,12 +639,26 @@ int main(int argc, char **argv, char **envp) {
     snprintf(injected_ld, need, "LD_LIBRARY_PATH=%s", ld_path_val);
   }
 
+  char *injected_preload = NULL;
+  int is_glibc_interp = (main_elf.has_interp && strstr(main_elf.interp, "ld-linux") != NULL);
+  if (is_glibc_interp && getenv("LD_PRELOAD") == NULL) {
+    char kpatch_phys[512];
+    if (resolve_cartridge_path_cfg("/lib/libkpatch_glibc.so", env_upper, env_lower, env_root,
+                                   kpatch_phys, sizeof(kpatch_phys)) == 0) {
+      const char *preload_val = (has_vfs && !disable_ptrace) ? "/lib/libkpatch_glibc.so" : kpatch_phys;
+      size_t need = strlen("LD_PRELOAD=") + strlen(preload_val) + 1;
+      sp -= need;
+      injected_preload = (char *)sp;
+      snprintf(injected_preload, need, "LD_PRELOAD=%s", preload_val);
+    }
+  }
+
   int target_argc = argc - guest_arg_start;
   char **target_argv = &argv[guest_arg_start];
 
   int envc = 0;
   while (envp && envp[envc] != NULL) envc++;
-  int extra_env = injected_ld ? 1 : 0;
+  int extra_env = (injected_ld ? 1 : 0) + (injected_preload ? 1 : 0);
 
   uintptr_t guest_uid = fake_root ? 0 : (uintptr_t)getuid();
   uintptr_t guest_euid = fake_root ? 0 : (uintptr_t)geteuid();
@@ -670,6 +697,7 @@ int main(int argc, char **argv, char **envp) {
   *p++ = 0;
   for (int i = 0; i < envc; i++) *p++ = (uintptr_t)envp[i];
   if (injected_ld) *p++ = (uintptr_t)injected_ld;
+  if (injected_preload) *p++ = (uintptr_t)injected_preload;
   *p++ = 0;
   for (size_t i = 0; i < aux_count; i++) {
     *p++ = auxv[i].a_type;

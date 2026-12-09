@@ -437,38 +437,189 @@ class CartridgeRepository(
     }
   }
 
-  fun listInstalledPackages(cartridge: CartridgeInfo): List<InstalledApkPackage> {
-    val mergedDbFile = resolvePhysicalFile(cartridge, "/lib/apk/db/installed")
-      ?.takeIf { it.isFile }
-      ?: return emptyList()
-    val mergedText = runCatching { mergedDbFile.readText() }.getOrNull().orEmpty()
-    val baseNames = if (!cartridge.isBase) {
-      val baseDb = File(cartridge.lowerPath, "lib/apk/db/installed")
-      if (baseDb.isFile) {
-        AlpinePackageParser.parseInstalledDb(runCatching { baseDb.readText() }.getOrNull().orEmpty())
-          .mapTo(hashSetOf()) { it.name }
-      } else {
-        emptySet()
-      }
-    } else {
-      emptySet()
+  fun detectLibcFlavor(cartridge: CartridgeInfo): LibcFlavor {
+    val hasGlibcLinker = listOf(
+      "/lib/ld-linux-aarch64.so.1",
+      "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+      "/usr/lib/ld-linux-aarch64.so.1",
+    ).any { resolvePhysicalFile(cartridge, it)?.exists() == true }
+    if (hasGlibcLinker) {
+      val hasPatchShim = resolvePhysicalFile(cartridge, "/lib/libkpatch_glibc.so")?.exists() == true ||
+        resolvePhysicalFile(cartridge, "/lib/aarch64-linux-gnu/libkpatch_glibc.so")?.exists() == true
+      return if (hasPatchShim) LibcFlavor.GLIBC_PATCHED else LibcFlavor.GLIBC
     }
-    return AlpinePackageParser.parseInstalledDb(
-      dbText = mergedText,
-      basePackageNames = baseNames,
-      isClone = !cartridge.isBase,
-    )
+    val hasMusl = resolvePhysicalFile(cartridge, "/lib/ld-musl-aarch64.so.1")?.exists() == true
+    return if (hasMusl) LibcFlavor.MUSL else LibcFlavor.NONE
   }
 
-  fun readApkRepositories(cartridge: CartridgeInfo): String {
-    val repoFile = resolvePhysicalFile(cartridge, "/etc/apk/repositories")
-      ?.takeIf { it.isFile }
-      ?: return ""
-    return runCatching { repoFile.readText() }.getOrDefault("")
+  fun detectPackageEcosystem(cartridge: CartridgeInfo): PackageEcosystem {
+    if (resolvePhysicalFile(cartridge, "/lib/apk/db/installed")?.isFile == true ||
+      resolvePhysicalFile(cartridge, "/etc/apk/repositories")?.isFile == true
+    ) {
+      return PackageEcosystem.APK
+    }
+    if (resolvePhysicalFile(cartridge, "/var/lib/dpkg/status")?.isFile == true ||
+      resolvePhysicalFile(cartridge, "/etc/apt/sources.list")?.isFile == true
+    ) {
+      return PackageEcosystem.APT
+    }
+    if (resolvePhysicalFile(cartridge, "/var/lib/pacman/local")?.isDirectory == true ||
+      resolvePhysicalFile(cartridge, "/etc/pacman.conf")?.isFile == true
+    ) {
+      return PackageEcosystem.PACMAN
+    }
+    return if (isAlpineInstalled()) PackageEcosystem.APK else PackageEcosystem.NONE
   }
+
+  fun readApkWorld(cartridge: CartridgeInfo): Set<String> {
+    val worldFile = resolvePhysicalFile(cartridge, "/etc/apk/world")?.takeIf { it.isFile }
+      ?: return emptySet()
+    val raw = runCatching { worldFile.readText() }.getOrDefault("")
+    return AlpinePackageParser.parseApkWorld(raw)
+  }
+
+  fun readApkWorldRaw(cartridge: CartridgeInfo): String {
+    val worldFile = resolvePhysicalFile(cartridge, "/etc/apk/world")?.takeIf { it.isFile }
+      ?: return ""
+    return runCatching { worldFile.readText() }.getOrDefault("")
+  }
+
+  fun listInstalledPackages(cartridge: CartridgeInfo): List<InstalledApkPackage> {
+    return when (detectPackageEcosystem(cartridge)) {
+      PackageEcosystem.APK, PackageEcosystem.NONE -> {
+        val mergedDbFile = resolvePhysicalFile(cartridge, "/lib/apk/db/installed")
+          ?.takeIf { it.isFile }
+          ?: return emptyList()
+        val mergedText = runCatching { mergedDbFile.readText() }.getOrNull().orEmpty()
+        val baseNames = if (!cartridge.isBase) {
+          val baseDb = File(cartridge.lowerPath, "lib/apk/db/installed")
+          if (baseDb.isFile) {
+            AlpinePackageParser.parseInstalledDb(runCatching { baseDb.readText() }.getOrNull().orEmpty())
+              .mapTo(hashSetOf()) { it.name }
+          } else {
+            emptySet()
+          }
+        } else {
+          emptySet()
+        }
+        val worldSet = readApkWorld(cartridge)
+        AlpinePackageParser.parseInstalledDb(
+          dbText = mergedText,
+          basePackageNames = baseNames,
+          isClone = !cartridge.isBase,
+          worldPackages = worldSet,
+        )
+      }
+      PackageEcosystem.APT -> {
+        val statusFile = resolvePhysicalFile(cartridge, "/var/lib/dpkg/status")
+          ?.takeIf { it.isFile }
+          ?: return emptyList()
+        val mergedText = runCatching { statusFile.readText() }.getOrNull().orEmpty()
+        val baseNames = if (!cartridge.isBase) {
+          val baseStatus = File(cartridge.lowerPath, "var/lib/dpkg/status")
+          if (baseStatus.isFile) {
+            AlpinePackageParser.parseDpkgStatus(runCatching { baseStatus.readText() }.getOrNull().orEmpty())
+              .mapTo(hashSetOf()) { it.name }
+          } else {
+            emptySet()
+          }
+        } else {
+          emptySet()
+        }
+        AlpinePackageParser.parseDpkgStatus(
+          statusText = mergedText,
+          basePackageNames = baseNames,
+          isClone = !cartridge.isBase,
+        )
+      }
+      PackageEcosystem.PACMAN -> {
+        val localEntries = listMergedDir(cartridge, "/var/lib/pacman/local")
+          .filter { it.isDirectory }
+        val descTexts = localEntries.mapNotNull { entry ->
+          resolvePhysicalFile(cartridge, "${entry.virtualPath}/desc")
+            ?.takeIf { it.isFile }
+            ?.let { runCatching { it.readText() }.getOrNull() }
+        }
+        val baseNames = if (!cartridge.isBase) {
+          val baseLocalDir = File(cartridge.lowerPath, "var/lib/pacman/local")
+          val baseDescs = baseLocalDir.listFiles()
+            ?.filter { it.isDirectory }
+            ?.mapNotNull { dir -> File(dir, "desc").takeIf { it.isFile }?.let { runCatching { it.readText() }.getOrNull() } }
+            .orEmpty()
+          AlpinePackageParser.parsePacmanLocalDescs(baseDescs).mapTo(hashSetOf()) { it.name }
+        } else {
+          emptySet()
+        }
+        AlpinePackageParser.parsePacmanLocalDescs(
+          descTexts = descTexts,
+          basePackageNames = baseNames,
+          isClone = !cartridge.isBase,
+        )
+      }
+    }
+  }
+
+  fun listCachedCatalogPackages(cartridge: CartridgeInfo): List<CatalogApkPackage> {
+    if (detectPackageEcosystem(cartridge) != PackageEcosystem.APK) return emptyList()
+    val entries = listMergedDir(cartridge, "/var/cache/apk")
+      .filter { !it.isDirectory && it.name.startsWith("APKINDEX.") && it.name.endsWith(".tar.gz") }
+    if (entries.isEmpty()) return emptyList()
+    val merged = linkedMapOf<String, CatalogApkPackage>()
+    for (entry in entries) {
+      val phys = resolvePhysicalFile(cartridge, entry.virtualPath) ?: continue
+      val tag = entry.name.removePrefix("APKINDEX.").removeSuffix(".tar.gz")
+      AlpinePackageParser.readCachedApkIndex(phys, repoTag = tag).forEach { pkg ->
+        if (!merged.containsKey(pkg.name)) {
+          merged[pkg.name] = pkg
+        }
+      }
+    }
+    return merged.values.sortedBy { it.name.lowercase(Locale.US) }
+  }
+
+  fun clearApkCache(cartridge: CartridgeInfo): Int {
+    val entries = listMergedDir(cartridge, "/var/cache/apk")
+      .filter { !it.isDirectory && (it.name.endsWith(".apk") || it.name.endsWith(".tar.gz")) }
+    var removed = 0
+    for (entry in entries) {
+      deleteEntry(cartridge, entry.virtualPath)
+      removed++
+    }
+    return removed
+  }
+
+  fun readRepoConfigText(
+    cartridge: CartridgeInfo,
+    ecosystem: PackageEcosystem = detectPackageEcosystem(cartridge),
+  ): String {
+    val path = when (ecosystem) {
+      PackageEcosystem.APK, PackageEcosystem.NONE -> "/etc/apk/repositories"
+      PackageEcosystem.APT -> "/etc/apt/sources.list"
+      PackageEcosystem.PACMAN -> "/etc/pacman.d/mirrorlist"
+    }
+    val file = resolvePhysicalFile(cartridge, path)?.takeIf { it.isFile } ?: return ""
+    return runCatching { file.readText() }.getOrDefault("")
+  }
+
+  fun saveRepoConfigText(
+    cartridge: CartridgeInfo,
+    ecosystem: PackageEcosystem,
+    content: String,
+  ) {
+    val path = when (ecosystem) {
+      PackageEcosystem.APK, PackageEcosystem.NONE -> "/etc/apk/repositories"
+      PackageEcosystem.APT -> "/etc/apt/sources.list"
+      PackageEcosystem.PACMAN -> "/etc/pacman.d/mirrorlist"
+    }
+    val normalized = if (content.isNotEmpty() && !content.endsWith("\n")) "$content\n" else content
+    writeFile(cartridge, path, normalized)
+  }
+
+  fun readApkRepositories(cartridge: CartridgeInfo): String =
+    readRepoConfigText(cartridge, PackageEcosystem.APK)
 
   fun saveApkRepositories(cartridge: CartridgeInfo, content: String) {
-    writeFile(cartridge, "/etc/apk/repositories", content)
+    saveRepoConfigText(cartridge, PackageEcosystem.APK, content)
   }
 
   fun writeFile(cartridge: CartridgeInfo, virtualPath: String, content: String) {
@@ -569,6 +720,7 @@ class CartridgeRepository(
     upperRoot.walkTopDown().forEach { f ->
       if (f == upperRoot || f.name == OPAQUE_MARKER) return@forEach
       val rel = f.relativeTo(upperRoot).invariantSeparatorsPath
+      if (isSyntheticProcCachePath(rel)) return@forEach
       if (f.name.startsWith(WHITEOUT_PREFIX)) {
         val targetName = f.name.removePrefix(WHITEOUT_PREFIX)
         val parentRel = f.parentFile?.relativeTo(upperRoot)?.invariantSeparatorsPath.orEmpty()
@@ -664,12 +816,17 @@ class CartridgeRepository(
     var whiteouts = 0
     upperDir.walkTopDown().forEach { f ->
       if (f != upperDir && f.name != OPAQUE_MARKER) {
+        val rel = f.relativeTo(upperDir).invariantSeparatorsPath
+        if (isSyntheticProcCachePath(rel)) return@forEach
         if (f.name.startsWith(WHITEOUT_PREFIX)) whiteouts++
         else if (f.isFile) changes++
       }
     }
     return changes to whiteouts
   }
+
+  private fun isSyntheticProcCachePath(rel: String): Boolean =
+    rel.startsWith("proc/.kexec_")
 
   private fun hasShebangHeader(file: File): Boolean {
     if (!file.isFile || file.length() < 3L || file.length() > 512 * 1024L) return false

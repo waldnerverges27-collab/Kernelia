@@ -173,7 +173,7 @@ fun KerneliaApp(
             onInstallAlpine = { url -> viewModel.installAlpineRootfs(url) },
             onSelectCartridge = { viewModel.selectCartridge(it.id) },
             onOpenTerminal = { cartridge ->
-              viewModel.startTerminal(cartridge)
+              viewModel.openCartridgeTerminal(cartridge)
               currentTab = KerneliaTab.TERMINAL
             },
             onOpenFiles = { cartridge ->
@@ -185,6 +185,9 @@ fun KerneliaApp(
             onCloneBase = { name, source -> viewModel.cloneBase(name, source) },
             onResetClone = { viewModel.resetClone(it) },
             onDeleteClone = { viewModel.deleteClone(it) },
+            cartridgeStatusMessage = uiState.cartridgeStatusMessage,
+            onExportCartridge = { cartridge, uri -> viewModel.exportCartridge(cartridge, uri) },
+            onImportCartridgeArchive = { name, uri -> viewModel.importCartridgeArchive(name, uri) },
             modifier = Modifier.weight(1f),
           )
 
@@ -198,6 +201,9 @@ fun KerneliaApp(
             onToggleShell = { viewModel.toggleShellFlavor() },
             onZoomOut = { viewModel.adjustTerminalFontSize(-1) },
             onZoomIn = { viewModel.adjustTerminalFontSize(1) },
+            onNewTab = { viewModel.createTerminalTab() },
+            onSelectTab = { viewModel.selectTerminalTab(it) },
+            onCloseTab = { viewModel.closeTerminalTab(it) },
             onResize = { cols, rows -> viewModel.resizeTerminal(cols, rows) },
             onClear = { viewModel.clearTerminal() },
             onOpenPackages = { viewModel.openPackages() },
@@ -236,6 +242,7 @@ fun KerneliaApp(
       }
 
       if (uiState.packages.isOpen) {
+        val pkgEcosystem = uiState.packages.ecosystem
         PackagesDialog(
           state = uiState.packages,
           onDismiss = { viewModel.closePackages() },
@@ -244,22 +251,32 @@ fun KerneliaApp(
             val target = uiState.packages.cartridge
             viewModel.closePackages()
             currentTab = KerneliaTab.TERMINAL
-            viewModel.runCommandInTerminal(target, "apk update")
+            viewModel.runCommandInTerminal(target, pkgEcosystem.updateCommand())
           },
           onRunApkUpgrade = {
             val target = uiState.packages.cartridge
             viewModel.closePackages()
             currentTab = KerneliaTab.TERMINAL
-            viewModel.runCommandInTerminal(target, "apk upgrade")
+            viewModel.runCommandInTerminal(target, pkgEcosystem.upgradeCommand())
           },
+          onRunApkFix = {
+            val target = uiState.packages.cartridge
+            viewModel.closePackages()
+            currentTab = KerneliaTab.TERMINAL
+            viewModel.runCommandInTerminal(target, pkgEcosystem.fixCommand())
+          },
+          onCleanCache = { viewModel.cleanPackageCache() },
           onToggleCommunityRepo = { enable -> viewModel.toggleCommunityRepo(enable) },
+          onToggleEdgeTestingRepo = { enable -> viewModel.toggleEdgeTestingRepo(enable) },
+          onSelectMirror = { mirrorBaseUrl -> viewModel.selectApkMirror(mirrorBaseUrl) },
+          onSaveRepositoriesText = { rawRepos -> viewModel.saveRepositoriesText(rawRepos) },
           onInstallPackage = { rawPkg ->
             val safe = viewModel.sanitizeApkPackageTokens(rawPkg)
             if (safe.isNotEmpty()) {
               val target = uiState.packages.cartridge
               viewModel.closePackages()
               currentTab = KerneliaTab.TERMINAL
-              viewModel.runCommandInTerminal(target, "apk add $safe")
+              viewModel.runCommandInTerminal(target, pkgEcosystem.installCommand(safe))
             }
           },
           onRemovePackage = { rawPkg ->
@@ -268,7 +285,7 @@ fun KerneliaApp(
               val target = uiState.packages.cartridge
               viewModel.closePackages()
               currentTab = KerneliaTab.TERMINAL
-              viewModel.runCommandInTerminal(target, "apk del $safe")
+              viewModel.runCommandInTerminal(target, pkgEcosystem.removeCommand(safe))
             }
           },
         )

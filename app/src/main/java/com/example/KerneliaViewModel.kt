@@ -25,7 +25,11 @@ import com.example.pty.ShellLauncher
 import com.example.terminal.TerminalSnapshot
 import com.example.terminal.Vt100Emulator
 import com.example.cartridge.AlpinePackageParser
+import com.example.cartridge.CartridgeArchive
+import com.example.cartridge.CatalogApkPackage
 import com.example.cartridge.InstalledApkPackage
+import com.example.cartridge.LibcFlavor
+import com.example.cartridge.PackageEcosystem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -38,6 +42,14 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.nio.charset.StandardCharsets
+
+data class TerminalSessionTab(
+  val sessionId: String,
+  val title: String,
+  val cartridgeId: String,
+  val isRunning: Boolean = false,
+  val isStarting: Boolean = false,
+)
 
 data class TerminalUiState(
   val isRunning: Boolean = false,
@@ -53,6 +65,8 @@ data class TerminalUiState(
   val preferBash: Boolean = false,
   val hasBashAvailable: Boolean = false,
   val fontSizeSp: Int = 13,
+  val activeSessionId: String = "tab-1",
+  val sessions: List<TerminalSessionTab> = emptyList(),
 )
 
 data class OpenFileEditorState(
@@ -73,8 +87,16 @@ data class PackagesUiState(
   val isOpen: Boolean = false,
   val cartridge: CartridgeInfo? = null,
   val isAlpineInstalled: Boolean = false,
+  val ecosystem: PackageEcosystem = PackageEcosystem.APK,
+  val libcFlavor: LibcFlavor = LibcFlavor.NONE,
   val installedPackages: List<InstalledApkPackage> = emptyList(),
+  val cachedCatalogPackages: List<CatalogApkPackage> = emptyList(),
   val communityRepoEnabled: Boolean = false,
+  val edgeTestingEnabled: Boolean = false,
+  val currentMirrorHost: String? = null,
+  val repositoriesText: String = "",
+  val worldText: String = "",
+  val statusMessage: String? = null,
 )
 
 data class CowChangesUiState(
@@ -97,6 +119,7 @@ data class KerneliaUiState(
   val cowChanges: CowChangesUiState = CowChangesUiState(),
   val diagnosticReport: DeviceDiagnosticReport? = null,
   val isProbing: Boolean = false,
+  val cartridgeStatusMessage: String? = null,
 ) {
   val activeCartridge: CartridgeInfo?
     get() = cartridges.firstOrNull { it.id == activeCartridgeId } ?: cartridges.firstOrNull()
@@ -113,10 +136,42 @@ class KerneliaViewModel @JvmOverloads constructor(
   ),
 ) : AndroidViewModel(application) {
 
-  private val emulator = Vt100Emulator(initialCols = 52, initialRows = 24)
-  private val inputDispatcher = Dispatchers.IO.limitedParallelism(1)
-  private var activeSession: PtySession? = null
-  private var readerJob: Job? = null
+  private class ManagedTerminalTab(
+    val sessionId: String,
+    var cartridgeId: String,
+    var title: String,
+    cols: Int,
+    rows: Int,
+  ) {
+    val emulator = Vt100Emulator(initialCols = cols, initialRows = rows)
+    val inputDispatcher = Dispatchers.IO.limitedParallelism(1)
+    var ptySession: PtySession? = null
+    var readerJob: Job? = null
+    var isRunning: Boolean = false
+    var isStarting: Boolean = false
+    var mode: ShellEngineMode? = null
+    var executablePath: String = ""
+    var notice: String? = null
+    var errorReason: String? = null
+    var launchReport: LaunchReport? = null
+    var ctrlArmed: Boolean = false
+    var altArmed: Boolean = false
+    var preferBash: Boolean = false
+  }
+
+  private var lastCols = 52
+  private var lastRows = 24
+  private var nextTabSeq = 2
+  private var activeTabId = "tab-1"
+  private val terminalTabs = mutableListOf(
+    ManagedTerminalTab(
+      sessionId = "tab-1",
+      cartridgeId = "base-0.1.0",
+      title = "Base Linux 0.1.0",
+      cols = lastCols,
+      rows = lastRows,
+    )
+  )
 
   private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
   private val _uiState = MutableStateFlow(
@@ -124,6 +179,14 @@ class KerneliaViewModel @JvmOverloads constructor(
       terminal = TerminalUiState(
         fontSizeSp = prefs.getInt(KEY_TERMINAL_FONT_SP, DEFAULT_TERMINAL_FONT_SP)
           .coerceIn(MIN_TERMINAL_FONT_SP, MAX_TERMINAL_FONT_SP),
+        activeSessionId = activeTabId,
+        sessions = listOf(
+          TerminalSessionTab(
+            sessionId = "tab-1",
+            title = "Base Linux 0.1.0",
+            cartridgeId = "base-0.1.0",
+          )
+        ),
       )
     )
   )
@@ -132,6 +195,47 @@ class KerneliaViewModel @JvmOverloads constructor(
   init {
     refreshCartridges()
     runDiagnostics()
+  }
+
+  private fun activeTab(): ManagedTerminalTab =
+    terminalTabs.firstOrNull { it.sessionId == activeTabId } ?: terminalTabs.first()
+
+  private fun publishActiveTerminal() {
+    val tab = activeTab()
+    val cartridges = _uiState.value.cartridges
+    val tabCartridge = cartridges.firstOrNull { it.id == tab.cartridgeId }
+      ?: _uiState.value.activeCartridge
+    val bashAvail = tabCartridge?.let { repository.hasBashInstalled(it) } ?: false
+    val snap = tab.emulator.snapshot()
+    val tabSummaries = terminalTabs.map {
+      TerminalSessionTab(
+        sessionId = it.sessionId,
+        title = it.title,
+        cartridgeId = it.cartridgeId,
+        isRunning = it.isRunning,
+        isStarting = it.isStarting,
+      )
+    }
+    _uiState.update { state ->
+      state.copy(
+        terminal = state.terminal.copy(
+          isRunning = tab.isRunning,
+          isStarting = tab.isStarting,
+          mode = tab.mode,
+          executablePath = tab.executablePath,
+          notice = tab.notice,
+          errorReason = tab.errorReason,
+          launchReport = tab.launchReport,
+          snapshot = snap,
+          ctrlArmed = tab.ctrlArmed,
+          altArmed = tab.altArmed,
+          preferBash = tab.preferBash,
+          hasBashAvailable = bashAvail,
+          activeSessionId = tab.sessionId,
+          sessions = tabSummaries,
+        )
+      )
+    }
   }
 
   fun refreshCartridges() {
@@ -231,45 +335,216 @@ class KerneliaViewModel @JvmOverloads constructor(
 
   fun deleteClone(cartridge: CartridgeInfo) {
     if (cartridge.isBase) return
+    val baseId = _uiState.value.cartridges.firstOrNull { it.isBase }?.id ?: "base-0.1.0"
+    terminalTabs.filter { it.cartridgeId == cartridge.id }.forEach { tab ->
+      stopTabSession(tab)
+      tab.cartridgeId = baseId
+      tab.title = "Base Linux 0.1.0"
+    }
     repository.deleteClone(cartridge)
     refreshCartridges()
+    publishActiveTerminal()
   }
 
-  // --- Terminal ---
+  fun exportCartridge(cartridge: CartridgeInfo, destinationUri: Uri) {
+    _uiState.update {
+      it.copy(cartridgeStatusMessage = "Exportando ${cartridge.name} a .tar.gz...")
+    }
+    viewModelScope.launch {
+      val result = runCatching {
+        withContext(Dispatchers.IO) {
+          val resolver = getApplication<Application>().contentResolver
+          val sourceRoot = if (cartridge.isBase) {
+            repository.baseRootfsDir()
+          } else {
+            java.io.File(cartridge.upperPath ?: cartridge.rootPath)
+          }
+          resolver.openOutputStream(destinationUri)?.use { out ->
+            CartridgeArchive.exportLayerTarGz(sourceRoot, out)
+          } ?: error("No se pudo abrir el destino para exportar")
+        }
+      }
+      result.onSuccess { stats ->
+        _uiState.update {
+          it.copy(
+            cartridgeStatusMessage = "Exportado ${cartridge.name}: ${stats.filesWritten} archivos, ${stats.symlinksWritten} enlaces, ${stats.directoriesWritten} dirs.",
+          )
+        }
+      }.onFailure { err ->
+        _uiState.update {
+          it.copy(
+            cartridgeStatusMessage = "Error al exportar ${cartridge.name}: ${err.message ?: "desconocido"}",
+          )
+        }
+      }
+    }
+  }
 
-  fun startTerminal(
+  fun importCartridgeArchive(name: String, sourceUri: Uri) {
+    _uiState.update {
+      it.copy(cartridgeStatusMessage = "Importando respaldo .tar.gz...")
+    }
+    viewModelScope.launch {
+      val result = runCatching {
+        withContext(Dispatchers.IO) {
+          val resolver = getApplication<Application>().contentResolver
+          resolver.openInputStream(sourceUri)?.use { input ->
+            CartridgeArchive.importCloneFromTarGz(
+              repository = repository,
+              rawName = name,
+              inputStream = input,
+            )
+          } ?: error("No se pudo leer el archivo .tar.gz seleccionado")
+        }
+      }
+      result.onSuccess { imported ->
+        refreshCartridges()
+        selectCartridge(imported.cartridge.id)
+        _uiState.update {
+          it.copy(
+            cartridgeStatusMessage = "Importado clon '${imported.cartridge.name}': ${imported.stats.filesExtracted} archivos, ${imported.stats.symlinksCreated} enlaces.",
+          )
+        }
+      }.onFailure { err ->
+        _uiState.update {
+          it.copy(
+            cartridgeStatusMessage = "Error al importar .tar.gz: ${err.message ?: "formato inválido"}",
+          )
+        }
+      }
+    }
+  }
+
+  // --- Terminal (Multi-session concurrent PTY) ---
+
+  fun createTerminalTab(
     cartridge: CartridgeInfo? = _uiState.value.activeCartridge,
+    autoStart: Boolean = true,
     initialCommand: String? = null,
   ) {
     val target = cartridge ?: return
+    val seq = nextTabSeq++
+    val newId = "tab-$seq"
+    val tab = ManagedTerminalTab(
+      sessionId = newId,
+      cartridgeId = target.id,
+      title = "${target.name} #$seq",
+      cols = lastCols,
+      rows = lastRows,
+    )
+    terminalTabs.add(tab)
+    activeTabId = newId
     if (target.id != _uiState.value.activeCartridgeId) {
       selectCartridge(target.id)
     }
+    publishActiveTerminal()
+    if (autoStart) {
+      startTerminal(target, initialCommand = initialCommand)
+    }
+  }
 
-    stopTerminalSession()
-    emulator.clear()
-    _uiState.update {
-      it.copy(
-        terminal = it.terminal.copy(
-          isStarting = true,
-          isRunning = false,
-          errorReason = null,
-          notice = null,
-          snapshot = emulator.snapshot(),
-        )
-      )
+  fun openCartridgeTerminal(cartridge: CartridgeInfo, initialCommand: String? = null) {
+    selectCartridge(cartridge.id)
+    val existing = terminalTabs.firstOrNull { it.cartridgeId == cartridge.id && it.isRunning }
+      ?: terminalTabs.firstOrNull { it.cartridgeId == cartridge.id }
+    if (existing != null) {
+      selectTerminalTab(existing.sessionId)
+      if (existing.isRunning && existing.ptySession != null) {
+        if (!initialCommand.isNullOrBlank()) {
+          sendInputToTab(existing, "$initialCommand\r")
+        }
+      } else if (!existing.isStarting) {
+        startTerminal(cartridge, initialCommand = initialCommand)
+      }
+      return
+    }
+    val current = activeTab()
+    if (!current.isRunning && !current.isStarting && terminalTabs.size == 1) {
+      current.cartridgeId = cartridge.id
+      current.title = cartridge.name
+      publishActiveTerminal()
+      startTerminal(cartridge, initialCommand = initialCommand)
+    } else {
+      createTerminalTab(cartridge, autoStart = true, initialCommand = initialCommand)
+    }
+  }
+
+  fun selectTerminalTab(sessionId: String) {
+    val tab = terminalTabs.firstOrNull { it.sessionId == sessionId } ?: return
+    activeTabId = tab.sessionId
+    if (tab.emulator.cols != lastCols || tab.emulator.rows != lastRows) {
+      tab.emulator.resize(lastCols, lastRows)
+      tab.ptySession?.resize(lastCols, lastRows)
+    }
+    if (_uiState.value.activeCartridgeId != tab.cartridgeId &&
+      _uiState.value.cartridges.any { it.id == tab.cartridgeId }
+    ) {
+      selectCartridge(tab.cartridgeId)
+    }
+    publishActiveTerminal()
+  }
+
+  fun closeTerminalTab(sessionId: String) {
+    if (terminalTabs.size <= 1) {
+      val only = terminalTabs.first()
+      stopTabSession(only)
+      only.emulator.clear()
+      publishActiveTerminal()
+      return
+    }
+    val idx = terminalTabs.indexOfFirst { it.sessionId == sessionId }
+    if (idx < 0) return
+    val removed = terminalTabs.removeAt(idx)
+    stopTabSession(removed)
+    if (activeTabId == sessionId) {
+      val next = terminalTabs[idx.coerceAtMost(terminalTabs.lastIndex)]
+      activeTabId = next.sessionId
+      if (next.emulator.cols != lastCols || next.emulator.rows != lastRows) {
+        next.emulator.resize(lastCols, lastRows)
+        next.ptySession?.resize(lastCols, lastRows)
+      }
+      if (_uiState.value.activeCartridgeId != next.cartridgeId &&
+        _uiState.value.cartridges.any { it.id == next.cartridgeId }
+      ) {
+        selectCartridge(next.cartridgeId)
+      }
+    }
+    publishActiveTerminal()
+  }
+
+  fun startTerminal(
+    cartridge: CartridgeInfo? = null,
+    initialCommand: String? = null,
+  ) {
+    val tab = activeTab()
+    val resolvedCartridge = cartridge
+      ?: _uiState.value.cartridges.firstOrNull { it.id == tab.cartridgeId }
+      ?: _uiState.value.activeCartridge
+      ?: return
+
+    tab.cartridgeId = resolvedCartridge.id
+    if (resolvedCartridge.id != _uiState.value.activeCartridgeId) {
+      selectCartridge(resolvedCartridge.id)
     }
 
+    stopTabSession(tab)
+    tab.emulator.clear()
+    tab.isStarting = true
+    tab.isRunning = false
+    tab.errorReason = null
+    tab.notice = null
+    publishActiveTerminal()
+
     viewModelScope.launch {
-      val preferBash = _uiState.value.terminal.preferBash
-      val preferred = repository.preferredShellExecutable(target, preferBash = preferBash)
+      val preferBash = tab.preferBash
+      val preferred = repository.preferredShellExecutable(resolvedCartridge, preferBash = preferBash)
       val bashSelected = preferBash && preferred.endsWith("/bash")
-      val cwd = repository.resolveWorkingDir(target)
-      val env = repository.buildEnvironment(target).toMutableMap().apply {
+      val cwd = repository.resolveWorkingDir(resolvedCartridge)
+      val env = repository.buildEnvironment(resolvedCartridge).toMutableMap().apply {
         put("SHELL", if (bashSelected) "/bin/bash" else "/bin/sh")
       }
-      val cols = emulator.cols
-      val rows = emulator.rows
+      val cols = tab.emulator.cols
+      val rows = tab.emulator.rows
 
       val outcome = withContext(Dispatchers.IO) {
         launcher.launch(
@@ -286,48 +561,36 @@ class KerneliaViewModel @JvmOverloads constructor(
 
       when (outcome) {
         is ShellLaunchOutcome.Connected -> {
-          activeSession = outcome.session
+          tab.ptySession = outcome.session
           val banner = buildString {
-            append("\u001b[1;32mKernelia\u001b[0m · cartucho=\u001b[36m${target.id}\u001b[0m\r\n")
+            append("\u001b[1;32mKernelia\u001b[0m · cartucho=\u001b[36m${resolvedCartridge.id}\u001b[0m · sesión=${tab.sessionId}\r\n")
             append("Motor: ${outcome.session.mode.label}\r\n")
             if (outcome.notice != null) {
               append("\u001b[33mAviso: ${outcome.notice}\u001b[0m\r\n")
             }
             append("\r\n")
           }
-          emulator.feedText(banner)
-          _uiState.update {
-            it.copy(
-              terminal = it.terminal.copy(
-                isStarting = false,
-                isRunning = true,
-                mode = outcome.session.mode,
-                executablePath = outcome.session.exePath,
-                notice = outcome.notice,
-                errorReason = null,
-                launchReport = outcome.primaryAttemptReport,
-                snapshot = emulator.snapshot(),
-              )
-            )
-          }
-          startReaderLoop(outcome.session)
+          tab.emulator.feedText(banner)
+          tab.isStarting = false
+          tab.isRunning = true
+          tab.mode = outcome.session.mode
+          tab.executablePath = outcome.session.exePath
+          tab.notice = outcome.notice
+          tab.errorReason = null
+          tab.launchReport = outcome.primaryAttemptReport
+          publishActiveTerminal()
+          startReaderLoop(tab, outcome.session)
           if (!initialCommand.isNullOrBlank()) {
-            sendInput("$initialCommand\r")
+            sendInputToTab(tab, "$initialCommand\r")
           }
         }
         is ShellLaunchOutcome.Failed -> {
-          emulator.feedText("\u001b[1;31mError al iniciar terminal:\u001b[0m ${outcome.reason}\r\n")
-          _uiState.update {
-            it.copy(
-              terminal = it.terminal.copy(
-                isStarting = false,
-                isRunning = false,
-                errorReason = outcome.reason,
-                launchReport = outcome.report,
-                snapshot = emulator.snapshot(),
-              )
-            )
-          }
+          tab.emulator.feedText("\u001b[1;31mError al iniciar terminal:\u001b[0m ${outcome.reason}\r\n")
+          tab.isStarting = false
+          tab.isRunning = false
+          tab.errorReason = outcome.reason
+          tab.launchReport = outcome.report
+          publishActiveTerminal()
         }
       }
     }
@@ -342,19 +605,15 @@ class KerneliaViewModel @JvmOverloads constructor(
     val physical = repository.resolvePhysicalFile(target, entry.virtualPath) ?: return
     val resolved = runCatching { physical.canonicalFile }.getOrDefault(physical)
 
-    stopTerminalSession()
-    emulator.clear()
-    _uiState.update {
-      it.copy(
-        terminal = it.terminal.copy(
-          isStarting = true,
-          isRunning = false,
-          errorReason = null,
-          notice = "Ejecutando ${entry.virtualPath} vía libkexec.so",
-          snapshot = emulator.snapshot(),
-        )
-      )
-    }
+    val tab = activeTab()
+    tab.cartridgeId = target.id
+    stopTabSession(tab)
+    tab.emulator.clear()
+    tab.isStarting = true
+    tab.isRunning = false
+    tab.errorReason = null
+    tab.notice = "Ejecutando ${entry.virtualPath} vía libkexec.so"
+    publishActiveTerminal()
 
     viewModelScope.launch {
       val cwd = repository.resolveWorkingDir(target)
@@ -369,8 +628,8 @@ class KerneliaViewModel @JvmOverloads constructor(
           preferredExecutable = resolved.absolutePath,
           cwd = cwd,
           env = env,
-          cols = emulator.cols,
-          rows = emulator.rows,
+          cols = tab.emulator.cols,
+          rows = tab.emulator.rows,
           allowFallbackShell = false,
           extraArgs = args,
           asInteractiveShell = false,
@@ -379,37 +638,25 @@ class KerneliaViewModel @JvmOverloads constructor(
       }
       when (outcome) {
         is ShellLaunchOutcome.Connected -> {
-          activeSession = outcome.session
-          emulator.feedText("\u001b[1;36mkexec\u001b[0m -> ${entry.virtualPath}\r\n\r\n")
-          _uiState.update {
-            it.copy(
-              terminal = it.terminal.copy(
-                isStarting = false,
-                isRunning = true,
-                mode = outcome.session.mode,
-                executablePath = outcome.session.exePath,
-                notice = outcome.notice ?: "Ejecutado vía kexec (${entry.virtualPath})",
-                errorReason = null,
-                launchReport = outcome.primaryAttemptReport,
-                snapshot = emulator.snapshot(),
-              )
-            )
-          }
-          startReaderLoop(outcome.session)
+          tab.ptySession = outcome.session
+          tab.emulator.feedText("\u001b[1;36mkexec\u001b[0m -> ${entry.virtualPath}\r\n\r\n")
+          tab.isStarting = false
+          tab.isRunning = true
+          tab.mode = outcome.session.mode
+          tab.executablePath = outcome.session.exePath
+          tab.notice = outcome.notice ?: "Ejecutado vía kexec (${entry.virtualPath})"
+          tab.errorReason = null
+          tab.launchReport = outcome.primaryAttemptReport
+          publishActiveTerminal()
+          startReaderLoop(tab, outcome.session)
         }
         is ShellLaunchOutcome.Failed -> {
-          emulator.feedText("\u001b[1;31mError kexec:\u001b[0m ${outcome.reason}\r\n")
-          _uiState.update {
-            it.copy(
-              terminal = it.terminal.copy(
-                isStarting = false,
-                isRunning = false,
-                errorReason = outcome.reason,
-                launchReport = outcome.report,
-                snapshot = emulator.snapshot(),
-              )
-            )
-          }
+          tab.emulator.feedText("\u001b[1;31mError kexec:\u001b[0m ${outcome.reason}\r\n")
+          tab.isStarting = false
+          tab.isRunning = false
+          tab.errorReason = outcome.reason
+          tab.launchReport = outcome.report
+          publishActiveTerminal()
         }
       }
     }
@@ -421,32 +668,34 @@ class KerneliaViewModel @JvmOverloads constructor(
     runCommandInTerminal(target, "chmod +x $quoted 2>/dev/null; $quoted")
   }
 
-  private fun startReaderLoop(session: PtySession) {
+  private fun startReaderLoop(tab: ManagedTerminalTab, session: PtySession) {
     val dirtySignal = Channel<Unit>(Channel.CONFLATED)
-    readerJob = viewModelScope.launch(Dispatchers.IO) {
+    tab.readerJob = viewModelScope.launch(Dispatchers.IO) {
       val publisherJob = launch {
         for (ignored in dirtySignal) {
-          val snap = emulator.snapshot()
-          _uiState.update { it.copy(terminal = it.terminal.copy(snapshot = snap)) }
+          if (tab.sessionId == activeTabId) {
+            val snap = tab.emulator.snapshot()
+            _uiState.update { it.copy(terminal = it.terminal.copy(snapshot = snap)) }
+          }
           delay(16)
         }
       }
       try {
         while (isActive && session.isAlive) {
           val chunk = session.readChunk(4096) ?: break
-          emulator.feedBytes(chunk)
+          tab.emulator.feedBytes(chunk)
           dirtySignal.trySend(Unit)
         }
       } finally {
         dirtySignal.close()
         publisherJob.join()
       }
-      emulator.feedText("\r\n\u001b[33m[Sesión finalizada]\u001b[0m\r\n")
-      val snap = emulator.snapshot()
-      _uiState.update {
-        it.copy(terminal = it.terminal.copy(isRunning = false, snapshot = snap))
+      tab.emulator.feedText("\r\n\u001b[33m[Sesión finalizada]\u001b[0m\r\n")
+      tab.isRunning = false
+      publishActiveTerminal()
+      withContext(Dispatchers.Main.immediate) {
+        refreshCartridges()
       }
-      refreshCartridges()
     }
   }
 
@@ -455,52 +704,64 @@ class KerneliaViewModel @JvmOverloads constructor(
     command: String,
   ) {
     val target = cartridge ?: return
-    val currentActive = _uiState.value.activeCartridgeId
-    val running = _uiState.value.terminal.isRunning && activeSession != null && target.id == currentActive
+    val tab = activeTab()
+    val running = tab.isRunning && tab.ptySession != null && target.id == tab.cartridgeId
     if (running) {
-      sendInput("$command\r")
+      sendInputToTab(tab, "$command\r")
     } else {
-      startTerminal(target, initialCommand = command)
+      openCartridgeTerminal(target, initialCommand = command)
     }
   }
 
   fun sendInput(raw: String) {
-    val session = activeSession ?: return
-    val state = _uiState.value.terminal
-    val bytes = if (state.ctrlArmed && raw.length == 1) {
+    sendInputToTab(activeTab(), raw)
+  }
+
+  private fun sendInputToTab(tab: ManagedTerminalTab, raw: String) {
+    val session = tab.ptySession ?: return
+    val bytes = if (tab.ctrlArmed && raw.length == 1) {
       val ch = raw[0].uppercaseChar()
       if (ch in '@'..'_' || ch in 'A'..'Z') {
         byteArrayOf((ch.code and 0x1F).toByte())
       } else {
         raw.toByteArray(StandardCharsets.UTF_8)
       }
-    } else if (state.altArmed) {
+    } else if (tab.altArmed) {
       byteArrayOf(0x1B) + raw.toByteArray(StandardCharsets.UTF_8)
     } else {
       raw.toByteArray(StandardCharsets.UTF_8)
     }
 
-    if (state.ctrlArmed || state.altArmed) {
-      _uiState.update { it.copy(terminal = it.terminal.copy(ctrlArmed = false, altArmed = false)) }
+    if (tab.ctrlArmed || tab.altArmed) {
+      tab.ctrlArmed = false
+      tab.altArmed = false
+      if (tab.sessionId == activeTabId) {
+        publishActiveTerminal()
+      }
     }
 
-    viewModelScope.launch(inputDispatcher) {
+    viewModelScope.launch(tab.inputDispatcher) {
       session.writeBytes(bytes)
     }
   }
 
   fun toggleCtrl() {
-    _uiState.update { it.copy(terminal = it.terminal.copy(ctrlArmed = !it.terminal.ctrlArmed)) }
+    val tab = activeTab()
+    tab.ctrlArmed = !tab.ctrlArmed
+    publishActiveTerminal()
   }
 
   fun toggleAlt() {
-    _uiState.update { it.copy(terminal = it.terminal.copy(altArmed = !it.terminal.altArmed)) }
+    val tab = activeTab()
+    tab.altArmed = !tab.altArmed
+    publishActiveTerminal()
   }
 
   fun toggleShellFlavor() {
-    val nextPreferBash = !_uiState.value.terminal.preferBash
-    _uiState.update { it.copy(terminal = it.terminal.copy(preferBash = nextPreferBash)) }
-    if (_uiState.value.terminal.isRunning || _uiState.value.terminal.isStarting) {
+    val tab = activeTab()
+    tab.preferBash = !tab.preferBash
+    publishActiveTerminal()
+    if (tab.isRunning || tab.isStarting) {
       startTerminal()
     }
   }
@@ -514,27 +775,33 @@ class KerneliaViewModel @JvmOverloads constructor(
   }
 
   fun resizeTerminal(cols: Int, rows: Int) {
-    if (cols == emulator.cols && rows == emulator.rows) return
-    emulator.resize(cols, rows)
-    activeSession?.resize(cols, rows)
-    _uiState.update {
-      it.copy(terminal = it.terminal.copy(snapshot = emulator.snapshot()))
-    }
+    lastCols = cols
+    lastRows = rows
+    val tab = activeTab()
+    if (cols == tab.emulator.cols && rows == tab.emulator.rows) return
+    tab.emulator.resize(cols, rows)
+    tab.ptySession?.resize(cols, rows)
+    publishActiveTerminal()
   }
 
   fun clearTerminal() {
-    emulator.clear()
-    _uiState.update {
-      it.copy(terminal = it.terminal.copy(snapshot = emulator.snapshot()))
-    }
+    val tab = activeTab()
+    tab.emulator.clear()
+    publishActiveTerminal()
+  }
+
+  private fun stopTabSession(tab: ManagedTerminalTab) {
+    tab.readerJob?.cancel()
+    tab.readerJob = null
+    tab.ptySession?.close()
+    tab.ptySession = null
+    tab.isRunning = false
+    tab.isStarting = false
   }
 
   fun stopTerminalSession() {
-    readerJob?.cancel()
-    readerJob = null
-    activeSession?.close()
-    activeSession = null
-    _uiState.update { it.copy(terminal = it.terminal.copy(isRunning = false, isStarting = false)) }
+    stopTabSession(activeTab())
+    publishActiveTerminal()
   }
 
   // --- Files (COW) ---
@@ -669,7 +936,17 @@ class KerneliaViewModel @JvmOverloads constructor(
     }
   }
 
-  // --- Packages (Fase 6: apk-tools over COW) ---
+  // --- Packages (Fase 6: apk / apt / pacman over COW) ---
+
+  private data class LoadedPackageSnapshot(
+    val packageManagerReady: Boolean,
+    val ecosystem: PackageEcosystem,
+    val libcFlavor: LibcFlavor,
+    val installed: List<InstalledApkPackage>,
+    val cachedCatalog: List<CatalogApkPackage>,
+    val reposText: String,
+    val worldText: String,
+  )
 
   fun openPackages(cartridge: CartridgeInfo? = _uiState.value.activeCartridge) {
     val target = cartridge ?: return
@@ -678,7 +955,9 @@ class KerneliaViewModel @JvmOverloads constructor(
         packages = it.packages.copy(
           isOpen = true,
           cartridge = target,
-          isAlpineInstalled = repository.isAlpineInstalled(),
+          isAlpineInstalled = repository.isAlpineInstalled() ||
+            repository.detectPackageEcosystem(target) != PackageEcosystem.NONE,
+          statusMessage = null,
         )
       )
     }
@@ -688,19 +967,38 @@ class KerneliaViewModel @JvmOverloads constructor(
   fun refreshPackages(cartridge: CartridgeInfo? = _uiState.value.packages.cartridge) {
     val target = cartridge ?: return
     viewModelScope.launch {
-      val (installedReady, pkgs, communityEnabled) = withContext(Dispatchers.IO) {
-        val ready = repository.isAlpineInstalled()
+      val snap = withContext(Dispatchers.IO) {
+        val ecosystem = repository.detectPackageEcosystem(target)
+        val libcFlavor = repository.detectLibcFlavor(target)
+        val ready = repository.isAlpineInstalled() || ecosystem != PackageEcosystem.NONE
         val installed = repository.listInstalledPackages(target)
-        val reposText = repository.readApkRepositories(target)
-        Triple(ready, installed, AlpinePackageParser.isCommunityRepoEnabled(reposText))
+        val cachedCatalog = repository.listCachedCatalogPackages(target)
+        val reposText = repository.readRepoConfigText(target, ecosystem)
+        val worldText = repository.readApkWorldRaw(target)
+        LoadedPackageSnapshot(
+          packageManagerReady = ready,
+          ecosystem = ecosystem,
+          libcFlavor = libcFlavor,
+          installed = installed,
+          cachedCatalog = cachedCatalog,
+          reposText = reposText,
+          worldText = worldText,
+        )
       }
       _uiState.update {
         it.copy(
           packages = it.packages.copy(
             cartridge = target,
-            isAlpineInstalled = installedReady,
-            installedPackages = pkgs,
-            communityRepoEnabled = communityEnabled,
+            isAlpineInstalled = snap.packageManagerReady,
+            ecosystem = snap.ecosystem,
+            libcFlavor = snap.libcFlavor,
+            installedPackages = snap.installed,
+            cachedCatalogPackages = snap.cachedCatalog,
+            communityRepoEnabled = AlpinePackageParser.isCommunityRepoEnabled(snap.reposText),
+            edgeTestingEnabled = AlpinePackageParser.isEdgeTestingRepoEnabled(snap.reposText),
+            currentMirrorHost = AlpinePackageParser.currentMirrorHost(snap.reposText),
+            repositoriesText = snap.reposText,
+            worldText = snap.worldText,
           )
         )
       }
@@ -708,13 +1006,33 @@ class KerneliaViewModel @JvmOverloads constructor(
   }
 
   fun toggleCommunityRepo(enable: Boolean) {
+    updateApkRepositories(
+      transform = { current -> AlpinePackageParser.toggleCommunityRepo(current, enable) },
+      notice = if (enable) "Repositorio community habilitado en el cartucho." else "Repositorio community desactivado.",
+    )
+  }
+
+  fun toggleEdgeTestingRepo(enable: Boolean) {
+    updateApkRepositories(
+      transform = { current -> AlpinePackageParser.toggleEdgeTestingRepo(current, enable) },
+      notice = if (enable) "Canal @testing (edge) habilitado." else "Canal @testing desactivado.",
+    )
+  }
+
+  fun selectApkMirror(mirrorBaseUrl: String) {
+    updateApkRepositories(
+      transform = { current -> AlpinePackageParser.setApkMirror(current, mirrorBaseUrl) },
+      notice = "Mirror actualizado a ${mirrorBaseUrl.substringAfter("://").substringBefore("/")}.",
+    )
+  }
+
+  fun saveRepositoriesText(rawContent: String) {
     val target = _uiState.value.packages.cartridge ?: return
+    val ecosystem = _uiState.value.packages.ecosystem
     viewModelScope.launch {
-      val communityEnabled = withContext(Dispatchers.IO) {
-        val current = repository.readApkRepositories(target)
-        val updated = AlpinePackageParser.toggleCommunityRepo(current, enable)
-        repository.saveApkRepositories(target, updated)
-        AlpinePackageParser.isCommunityRepoEnabled(updated)
+      val updated = withContext(Dispatchers.IO) {
+        repository.saveRepoConfigText(target, ecosystem, rawContent)
+        repository.readRepoConfigText(target, ecosystem)
       }
       refreshCartridges()
       _uiState.update { state ->
@@ -722,7 +1040,62 @@ class KerneliaViewModel @JvmOverloads constructor(
         state.copy(
           packages = state.packages.copy(
             cartridge = freshCartridge,
-            communityRepoEnabled = communityEnabled,
+            repositoriesText = updated,
+            communityRepoEnabled = AlpinePackageParser.isCommunityRepoEnabled(updated),
+            edgeTestingEnabled = AlpinePackageParser.isEdgeTestingRepoEnabled(updated),
+            currentMirrorHost = AlpinePackageParser.currentMirrorHost(updated),
+            statusMessage = "Configuración de repositorios guardada en capa COW.",
+          )
+        )
+      }
+    }
+  }
+
+  fun cleanPackageCache() {
+    val target = _uiState.value.packages.cartridge ?: return
+    viewModelScope.launch {
+      val removedCount = withContext(Dispatchers.IO) {
+        repository.clearApkCache(target)
+      }
+      refreshCartridges()
+      refreshPackages(target)
+      _uiState.update { state ->
+        state.copy(
+          packages = state.packages.copy(
+            statusMessage = if (removedCount > 0) {
+              "Se limpiaron $removedCount archivo(s) de caché en /var/cache/apk."
+            } else {
+              "No había paquetes o índices en /var/cache/apk."
+            },
+          )
+        )
+      }
+    }
+  }
+
+  private fun updateApkRepositories(
+    transform: (String) -> String,
+    notice: String,
+  ) {
+    val target = _uiState.value.packages.cartridge ?: return
+    viewModelScope.launch {
+      val updated = withContext(Dispatchers.IO) {
+        val current = repository.readApkRepositories(target)
+        val next = transform(current)
+        repository.saveApkRepositories(target, next)
+        next
+      }
+      refreshCartridges()
+      _uiState.update { state ->
+        val freshCartridge = state.cartridges.firstOrNull { it.id == target.id } ?: target
+        state.copy(
+          packages = state.packages.copy(
+            cartridge = freshCartridge,
+            repositoriesText = updated,
+            communityRepoEnabled = AlpinePackageParser.isCommunityRepoEnabled(updated),
+            edgeTestingEnabled = AlpinePackageParser.isEdgeTestingRepoEnabled(updated),
+            currentMirrorHost = AlpinePackageParser.currentMirrorHost(updated),
+            statusMessage = notice,
           )
         )
       }
@@ -730,7 +1103,7 @@ class KerneliaViewModel @JvmOverloads constructor(
   }
 
   fun closePackages() {
-    _uiState.update { it.copy(packages = it.packages.copy(isOpen = false)) }
+    _uiState.update { it.copy(packages = it.packages.copy(isOpen = false, statusMessage = null)) }
   }
 
   fun sanitizeApkPackageTokens(raw: String): String =
@@ -801,7 +1174,7 @@ class KerneliaViewModel @JvmOverloads constructor(
 
   override fun onCleared() {
     super.onCleared()
-    stopTerminalSession()
+    terminalTabs.forEach { stopTabSession(it) }
   }
 
   companion object {

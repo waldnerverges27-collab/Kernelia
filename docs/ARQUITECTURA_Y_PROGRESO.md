@@ -87,10 +87,13 @@ Funciones JNI expuestas bajo `com.example.pty.KptyNative`:
 
 ---
 
-## 4. Próximos pasos (Fase 6 — Gestor de paquetes `apk` y compatibilidad de distros)
+## 4. Progreso de fases recientes (Fase 6 completada -> Fase 7: `glibc` parcheada)
 
-1. Probar en **Terminal** operaciones reales de red y escritura COW con `apk update`, `apk add nano` o `apk add python3` (en un clon COW para mantener limpio `base-0.1.0`).
-2. Si algún paquete o descarga HTTPS de `apk` dispara una syscall no contemplada en `kexec_vfs.c`, añadirla al supervisor `ptrace` (revisando la salida `KEXEC_SIGSYS_RECOVER` / `KEXEC_SYSCALLS`).
+- **Fase 6 (Completada):** Centro de paquetes COW multi-ecosistema (`apk`, `apt`, `pacman`), lectura de `/etc/apk/world` y archivos comprimidos `APKINDEX.*.tar.gz`, perfiles rápidos, selector de *mirrors* y canal `@testing`, además de limpieza selectiva de `/var/cache/apk` y endurecimiento de `AT_RANDOM` / `/proc/{meminfo,cpuinfo}` / `close_range`.
+- **Fase 7 (Nueva — previa al soporte gráfico Fase 8):** Capa **`glibc` parcheada y compatibilidad multi-distro** (`Debian` / `Ubuntu` / `Arch Linux ARM` sin `chroot`). Ver diseño completo en [`docs/FASE7_GLIBC_PARCHEADA.md`](FASE7_GLIBC_PARCHEADA.md) y kit fuente en `scripts/parches/glibc/`.
+  1. Compilar `libkpatch_glibc.so` / `glibc` parcheada en host Linux con `scripts/build-glibc-arm64.sh`.
+  2. Validar ejecución nativa de `ld-linux-aarch64.so.1`, `apt-get` y `pacman` sobre cartuchos COW en hardware ARM64 usando los nuevos fallbacks `clone3` / `fchmodat2` / `pkey_*` y `LD_LIBRARY_PATH` multiarch de `libkexec.so`.
+- **Fase 8 (Futura):** Soporte gráfico opcional (Wayland / Xwayland / Termux-X11).
 
 ---
 
