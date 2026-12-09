@@ -7,6 +7,7 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
@@ -81,9 +82,13 @@ class ExampleRobolectricTest {
     composeTestRule.onNodeWithTag("nav_archivos").performClick()
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("files_create_fab").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("files_import_button").assertIsDisplayed()
     composeTestRule.onNodeWithTag("files_list")
       .performScrollToNode(hasTestTag("file_row_etc"))
     composeTestRule.onNodeWithTag("file_row_etc").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("files_quick_path_/etc").performClick()
+    composeTestRule.waitForIdle()
+    assertEquals("/etc", vm.uiState.value.files.currentDir)
 
     // Navigate to Diagnostics tab
     composeTestRule.onNodeWithTag("nav_diagnostico").performClick()
@@ -110,6 +115,20 @@ class ExampleRobolectricTest {
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("terminal_paste_button").performClick()
     composeTestRule.waitForIdle()
+    val initialFont = vm.uiState.value.terminal.fontSizeSp
+    composeTestRule.onNodeWithTag("terminal_zoom_in_button").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(initialFont + 1, vm.uiState.value.terminal.fontSizeSp)
+    composeTestRule.onNodeWithTag("terminal_zoom_out_button").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(initialFont, vm.uiState.value.terminal.fontSizeSp)
+    composeTestRule.onNodeWithTag("terminal_home_key").performScrollTo().performClick()
+    composeTestRule.onNodeWithTag("terminal_pgup_key").performScrollTo().performClick()
+    composeTestRule.waitUntil(timeoutMillis = 3000) {
+      ShadowLooper.idleMainLooper()
+      fakeLauncher.writtenPayloads.contains("\u001b[H") &&
+        fakeLauncher.writtenPayloads.contains("\u001b[5~")
+    }
     composeTestRule.onNodeWithTag("terminal_packages_button").performClick()
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("close_packages_button").performClick()

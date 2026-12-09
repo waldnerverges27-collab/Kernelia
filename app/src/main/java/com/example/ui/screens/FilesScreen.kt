@@ -1,6 +1,10 @@
 package com.example.ui.screens
 
+import android.net.Uri
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,22 +14,28 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -61,15 +71,30 @@ fun FilesScreen(
   onNavigateDir: (String) -> Unit,
   onOpenEntry: (VirtualFileEntry) -> Unit,
   onRunElf: (VirtualFileEntry) -> Unit,
+  onRunScriptPath: (String) -> Unit,
   onCloseFile: () -> Unit,
   onSaveFile: (String) -> Unit,
   onCreateEntry: (String, Boolean) -> Unit,
   onDeleteEntry: (VirtualFileEntry) -> Unit,
+  onImportUri: (Uri) -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   var showCreateDialog by remember { mutableStateOf(false) }
   var newEntryName by remember { mutableStateOf("") }
   var isNewDir by remember { mutableStateOf(false) }
+  var filterQuery by remember(filesState.currentDir) { mutableStateOf("") }
+
+  val importLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument()
+  ) { uri ->
+    if (uri != null) onImportUri(uri)
+  }
+
+  val filteredEntries = remember(filesState.entries, filterQuery) {
+    val q = filterQuery.trim()
+    if (q.isEmpty()) filesState.entries
+    else filesState.entries.filter { it.name.contains(q, ignoreCase = true) }
+  }
 
   Box(modifier = modifier.fillMaxSize()) {
     Column(modifier = Modifier.fillMaxSize()) {
@@ -78,10 +103,10 @@ fun FilesScreen(
         color = MaterialTheme.colorScheme.surfaceContainer,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         shape = RoundedCornerShape(14.dp),
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
       ) {
         Row(
-          modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -108,7 +133,57 @@ fun FilesScreen(
               style = MaterialTheme.typography.titleMedium,
             )
           }
+          IconButton(
+            onClick = { importLauncher.launch(arrayOf("*/*")) },
+            modifier = Modifier.testTag("files_import_button"),
+          ) {
+            Icon(
+              Icons.Filled.UploadFile,
+              contentDescription = "Importar archivo del dispositivo",
+              tint = MaterialTheme.colorScheme.secondary,
+            )
+          }
         }
+      }
+
+      // Quick virtual paths + search filter
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .padding(horizontal = 16.dp)
+          .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        listOf("/", "/root", "/etc", "/etc/apk", "/tmp", "/usr/bin").forEach { quickPath ->
+          FilterChip(
+            selected = filesState.currentDir == quickPath,
+            onClick = { onNavigateDir(quickPath) },
+            label = { Text(quickPath, style = MaterialTheme.typography.labelSmall) },
+            modifier = Modifier.heightIn(min = 48.dp).testTag("files_quick_path_$quickPath"),
+          )
+        }
+      }
+
+      if (filesState.entries.size >= 8 || filterQuery.isNotEmpty()) {
+        OutlinedTextField(
+          value = filterQuery,
+          onValueChange = { filterQuery = it },
+          placeholder = { Text("Filtrar en ${filesState.currentDir}...") },
+          leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+          trailingIcon = {
+            if (filterQuery.isNotEmpty()) {
+              IconButton(onClick = { filterQuery = "" }) {
+                Icon(Icons.Filled.Close, contentDescription = "Limpiar filtro")
+              }
+            }
+          },
+          singleLine = true,
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp)
+            .testTag("files_filter_input"),
+        )
       }
 
       if (filesState.statusMessage != null) {
@@ -120,10 +195,10 @@ fun FilesScreen(
         )
       }
 
-      if (filesState.entries.isEmpty()) {
+      if (filteredEntries.isEmpty()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
           Text(
-            text = "Directorio vacío (capa COW)",
+            text = if (filterQuery.isNotEmpty()) "Sin coincidencias para \"$filterQuery\"" else "Directorio vacío (capa COW)",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -131,10 +206,10 @@ fun FilesScreen(
       } else {
         LazyColumn(
           modifier = Modifier.fillMaxSize().testTag("files_list"),
-          contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 96.dp),
+          contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 96.dp),
           verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-          items(filesState.entries, key = { it.virtualPath }) { entry ->
+          items(filteredEntries, key = { it.virtualPath }) { entry ->
             FileEntryRow(
               entry = entry,
               onClick = { onOpenEntry(entry) },
@@ -226,10 +301,28 @@ fun FilesScreen(
         )
       },
       confirmButton = {
-        Button(
-          onClick = { onSaveFile(editedText) },
-          modifier = Modifier.testTag("save_file_button"),
-        ) { Text("Guardar") }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          val runnable = editedText.startsWith("#!") ||
+            openFile.virtualPath.endsWith(".sh") ||
+            openFile.virtualPath.endsWith(".py")
+          if (runnable) {
+            TextButton(
+              onClick = {
+                onSaveFile(editedText)
+                onRunScriptPath(openFile.virtualPath)
+              },
+              modifier = Modifier.testTag("run_open_script_button"),
+            ) {
+              Icon(Icons.Filled.PlayArrow, contentDescription = null)
+              Spacer(Modifier.width(4.dp))
+              Text("Ejecutar")
+            }
+          }
+          Button(
+            onClick = { onSaveFile(editedText) },
+            modifier = Modifier.testTag("save_file_button"),
+          ) { Text("Guardar") }
+        }
       },
       dismissButton = {
         TextButton(onClick = onCloseFile) { Text("Cerrar") }
@@ -268,20 +361,25 @@ private fun FileEntryRow(
           text = when {
             entry.isDirectory -> "Directorio"
             entry.isExecutableElf -> "ELF64 aarch64 · ${entry.sizeBytes} bytes"
+            entry.isExecutableScript -> "Script #! · ${entry.sizeBytes} bytes"
             else -> "${entry.sizeBytes} bytes"
           },
           style = MaterialTheme.typography.bodySmall,
-          color = if (entry.isExecutableElf) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+          color = if (entry.isExecutableElf || entry.isExecutableScript) {
+            MaterialTheme.colorScheme.primary
+          } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+          },
         )
       }
-      if (entry.isExecutableElf) {
+      if (entry.isExecutableElf || entry.isExecutableScript) {
         IconButton(
           onClick = onRunElf,
           modifier = Modifier.testTag("run_elf_${entry.name}"),
         ) {
           Icon(
             Icons.Filled.PlayArrow,
-            contentDescription = "Ejecutar ${entry.name} con kexec",
+            contentDescription = "Ejecutar ${entry.name}",
             tint = MaterialTheme.colorScheme.primary,
           )
         }

@@ -27,6 +27,7 @@ data class VirtualFileEntry(
   val sizeBytes: Long,
   val origin: CowLayerOrigin,
   val isExecutableElf: Boolean = false,
+  val isExecutableScript: Boolean = false,
 )
 
 sealed interface VirtualReadResult {

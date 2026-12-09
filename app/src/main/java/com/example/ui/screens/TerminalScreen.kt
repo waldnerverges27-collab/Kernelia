@@ -83,11 +83,14 @@ fun TerminalScreen(
   onSendInput: (String) -> Unit,
   onToggleCtrl: () -> Unit,
   onToggleAlt: () -> Unit,
+  onToggleShell: () -> Unit,
   onResize: (Int, Int) -> Unit,
   onClear: () -> Unit,
   onOpenPackages: () -> Unit,
   onOpenDiagnostics: () -> Unit,
   modifier: Modifier = Modifier,
+  onZoomOut: () -> Unit = {},
+  onZoomIn: () -> Unit = {},
 ) {
   val clipboardManager = LocalClipboardManager.current
   val keyboardController = LocalSoftwareKeyboardController.current
@@ -185,12 +188,13 @@ fun TerminalScreen(
             style = MaterialTheme.typography.titleMedium,
           )
           val dims = "${terminalState.snapshot.cols}×${terminalState.snapshot.rows}"
+          val fontLabel = "${terminalState.fontSizeSp}sp"
           val statusLabel = when {
             terminalState.isStarting -> "Iniciando shell ($dims)..."
-            terminalState.isRunning && isInputFocused -> "${terminalState.mode?.label ?: "Conectado"} · $dims · Teclado"
-            terminalState.isRunning -> "${terminalState.mode?.label ?: "Conectado"} · $dims · Toca para escribir"
+            terminalState.isRunning && isInputFocused -> "${terminalState.mode?.label ?: "Conectado"} · $dims · $fontLabel · Teclado"
+            terminalState.isRunning -> "${terminalState.mode?.label ?: "Conectado"} · $dims · $fontLabel"
             terminalState.errorReason != null -> "Error de lanzamiento"
-            else -> "Detenida · $dims"
+            else -> "Detenida · $dims · $fontLabel"
           }
           Text(
             text = statusLabel,
@@ -310,11 +314,12 @@ fun TerminalScreen(
         .testTag("terminal_viewport"),
     ) {
       val textMeasurer = rememberTextMeasurer()
-      val monoStyle = remember {
+      val fontSizeSp = terminalState.fontSizeSp.coerceIn(10, 18)
+      val monoStyle = remember(fontSizeSp) {
         TextStyle(
           fontFamily = JetBrainsMonoFontFamily,
-          fontSize = 13.sp,
-          lineHeight = 17.sp,
+          fontSize = fontSizeSp.sp,
+          lineHeight = (fontSizeSp + 4).sp,
         )
       }
       val charSize = remember(textMeasurer, monoStyle) {
@@ -338,6 +343,7 @@ fun TerminalScreen(
       TerminalInputBridge(
         focusRequester = focusRequester,
         resetTrigger = resetInputCounter,
+        applicationCursorKeys = terminalState.snapshot.applicationCursorKeys,
         onFocusChanged = { focused -> isInputFocused = focused },
         onSend = ::sendToTerminal,
         onPaste = ::pasteFromClipboard,
@@ -522,16 +528,57 @@ fun TerminalScreen(
         label = { Text("ALT", style = MaterialTheme.typography.labelSmall) },
         modifier = Modifier.heightIn(min = 48.dp),
       )
-      SpecialKeyChip("↑") { sendToTerminal("\u001b[A") }
-      SpecialKeyChip("↓") { sendToTerminal("\u001b[B") }
-      SpecialKeyChip("←") { sendToTerminal("\u001b[D") }
-      SpecialKeyChip("→") { sendToTerminal("\u001b[C") }
+      val arrowPrefix = if (terminalState.snapshot.applicationCursorKeys) "\u001bO" else "\u001b["
+      SpecialKeyChip("↑") { sendToTerminal("${arrowPrefix}A") }
+      SpecialKeyChip("↓") { sendToTerminal("${arrowPrefix}B") }
+      SpecialKeyChip("←") { sendToTerminal("${arrowPrefix}D") }
+      SpecialKeyChip("→") { sendToTerminal("${arrowPrefix}C") }
+      SpecialKeyChip("HOME", Modifier.testTag("terminal_home_key")) { sendToTerminal("${arrowPrefix}H") }
+      SpecialKeyChip("END", Modifier.testTag("terminal_end_key")) { sendToTerminal("${arrowPrefix}F") }
+      SpecialKeyChip("PGUP", Modifier.testTag("terminal_pgup_key")) { sendToTerminal("\u001b[5~") }
+      SpecialKeyChip("PGDN", Modifier.testTag("terminal_pgdn_key")) { sendToTerminal("\u001b[6~") }
+      OutlinedButton(
+        onClick = onZoomOut,
+        enabled = terminalState.fontSizeSp > 10,
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier.heightIn(min = 48.dp).testTag("terminal_zoom_out_button"),
+      ) {
+        Text("A-", style = MaterialTheme.typography.labelSmall)
+      }
+      OutlinedButton(
+        onClick = onZoomIn,
+        enabled = terminalState.fontSizeSp < 18,
+        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+        shape = RoundedCornerShape(8.dp),
+        modifier = Modifier.heightIn(min = 48.dp).testTag("terminal_zoom_in_button"),
+      ) {
+        Text("A+", style = MaterialTheme.typography.labelSmall)
+      }
       SpecialKeyChip("|") { sendToTerminal("|") }
       SpecialKeyChip("/") { sendToTerminal("/") }
       SpecialKeyChip("-") { sendToTerminal("-") }
       SpecialKeyChip("~") { sendToTerminal("~") }
+      SpecialKeyChip(":") { sendToTerminal(":") }
+      SpecialKeyChip(">") { sendToTerminal(">") }
       SpecialKeyChip("ls /") { runQuick("ls -la /") }
       SpecialKeyChip("alpine") { runQuick("cat /etc/alpine-release && uname -a && id") }
+      if (terminalState.hasBashAvailable) {
+        FilterChip(
+          selected = terminalState.preferBash,
+          onClick = {
+            onToggleShell()
+            focusTerminalKeyboard(showIme = true)
+          },
+          label = {
+            Text(
+              text = if (terminalState.preferBash) "shell: bash" else "shell: sh",
+              style = MaterialTheme.typography.labelSmall,
+            )
+          },
+          modifier = Modifier.heightIn(min = 48.dp).testTag("terminal_shell_chip"),
+        )
+      }
       SpecialKeyChip("apk ver") { runQuick("apk --version") }
       SpecialKeyChip("apk upd") { runQuick("apk update") }
       SpecialKeyChip("apk nano") { runQuick("apk add nano") }
@@ -541,12 +588,16 @@ fun TerminalScreen(
 }
 
 @Composable
-private fun SpecialKeyChip(label: String, onClick: () -> Unit) {
+private fun SpecialKeyChip(
+  label: String,
+  modifier: Modifier = Modifier,
+  onClick: () -> Unit,
+) {
   OutlinedButton(
     onClick = onClick,
     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
     shape = RoundedCornerShape(8.dp),
-    modifier = Modifier.heightIn(min = 48.dp),
+    modifier = modifier.heightIn(min = 48.dp),
   ) {
     Text(label, style = MaterialTheme.typography.labelSmall)
   }

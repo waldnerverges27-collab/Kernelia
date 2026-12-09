@@ -34,6 +34,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import com.example.terminal.TerminalCell
 import com.example.terminal.TerminalSnapshot
@@ -106,6 +107,7 @@ private fun commonPrefixLen(a: String, b: String): Int {
 internal fun TerminalInputBridge(
   focusRequester: FocusRequester,
   resetTrigger: Int,
+  applicationCursorKeys: Boolean = false,
   onFocusChanged: (Boolean) -> Unit,
   onSend: (String) -> Unit,
   onPaste: () -> Unit,
@@ -154,6 +156,7 @@ internal fun TerminalInputBridge(
       .onPreviewKeyEvent { keyEvent ->
         handleTerminalHardwareKey(
           event = keyEvent,
+          applicationCursorKeys = applicationCursorKeys,
           onSend = onSend,
           onPaste = onPaste,
         )
@@ -164,6 +167,7 @@ internal fun TerminalInputBridge(
 
 internal fun handleTerminalHardwareKey(
   event: KeyEvent,
+  applicationCursorKeys: Boolean = false,
   onSend: (String) -> Unit,
   onPaste: () -> Unit,
 ): Boolean {
@@ -199,6 +203,7 @@ internal fun handleTerminalHardwareKey(
     }
   }
 
+  val arrowPrefix = if (applicationCursorKeys) "\u001bO" else "\u001b["
   return when (event.key) {
     Key.Enter, Key.NumPadEnter -> {
       onSend("\r")
@@ -206,6 +211,10 @@ internal fun handleTerminalHardwareKey(
     }
     Key.Backspace -> {
       onSend("\u007F")
+      true
+    }
+    Key.Delete -> {
+      onSend("\u001b[3~")
       true
     }
     Key.Tab -> {
@@ -216,20 +225,36 @@ internal fun handleTerminalHardwareKey(
       onSend("\u001b")
       true
     }
+    Key.MoveHome -> {
+      onSend("${arrowPrefix}H")
+      true
+    }
+    Key.MoveEnd -> {
+      onSend("${arrowPrefix}F")
+      true
+    }
+    Key.PageUp -> {
+      onSend("\u001b[5~")
+      true
+    }
+    Key.PageDown -> {
+      onSend("\u001b[6~")
+      true
+    }
     Key.DirectionUp -> {
-      onSend("\u001b[A")
+      onSend("${arrowPrefix}A")
       true
     }
     Key.DirectionDown -> {
-      onSend("\u001b[B")
+      onSend("${arrowPrefix}B")
       true
     }
     Key.DirectionRight -> {
-      onSend("\u001b[C")
+      onSend("${arrowPrefix}C")
       true
     }
     Key.DirectionLeft -> {
-      onSend("\u001b[D")
+      onSend("${arrowPrefix}D")
       true
     }
     else -> false
@@ -255,6 +280,21 @@ private val ansiPalette = listOf(
   Color(0xFFFFFFFF), // 15 bright white
 )
 
+internal fun xterm256Color(index: Int): Color? {
+  if (index < 0 || index > 255) return null
+  if (index < 16) return ansiPalette[index]
+  if (index < 232) {
+    val cube = index - 16
+    val r6 = cube / 36
+    val g6 = (cube % 36) / 6
+    val b6 = cube % 6
+    fun level(v: Int): Int = if (v == 0) 0 else 55 + v * 40
+    return Color(red = level(r6), green = level(g6), blue = level(b6))
+  }
+  val gray = 8 + (index - 232) * 10
+  return Color(red = gray, green = gray, blue = gray)
+}
+
 internal fun renderScrollbackText(lines: List<List<TerminalCell>>): AnnotatedString =
   renderLinesToAnnotatedString(
     lines = lines,
@@ -266,8 +306,8 @@ internal fun renderScrollbackText(lines: List<List<TerminalCell>>): AnnotatedStr
 internal fun renderVisibleText(snapshot: TerminalSnapshot): AnnotatedString =
   renderLinesToAnnotatedString(
     lines = snapshot.visibleLines,
-    cursorRow = snapshot.cursorRow,
-    cursorCol = snapshot.cursorCol,
+    cursorRow = if (snapshot.cursorVisible) snapshot.cursorRow else -1,
+    cursorCol = if (snapshot.cursorVisible) snapshot.cursorCol else -1,
     appendTrailingNewline = false,
   )
 
@@ -282,7 +322,9 @@ internal fun renderLinesToAnnotatedString(
   appendTrailingNewline: Boolean,
 ): AnnotatedString = buildAnnotatedString {
   lines.forEachIndexed { rowIdx, line ->
-    val lastNonSpace = line.indexOfLast { it.ch != ' ' || it.bgColorIndex != TerminalCell.DEFAULT_BG }
+    val lastNonSpace = line.indexOfLast {
+      it.ch != ' ' || it.bgColorIndex != TerminalCell.DEFAULT_BG || it.underline
+    }
     val renderLimit = if (rowIdx == cursorRow) {
       maxOf(lastNonSpace + 1, cursorCol + 1).coerceAtMost(line.size)
     } else {
@@ -297,6 +339,7 @@ internal fun renderLinesToAnnotatedString(
       val bgIdx = firstCell.bgColorIndex
       val bold = firstCell.bold
       val inverse = firstCell.inverse
+      val underline = firstCell.underline
 
       var runEnd = runStart + 1
       if (!firstCursor) {
@@ -306,7 +349,8 @@ internal fun renderLinesToAnnotatedString(
           if (next.fgColorIndex != fgIdx ||
             next.bgColorIndex != bgIdx ||
             next.bold != bold ||
-            next.inverse != inverse
+            next.inverse != inverse ||
+            next.underline != underline
           ) {
             break
           }
@@ -318,13 +362,14 @@ internal fun renderLinesToAnnotatedString(
         fgIdx == TerminalCell.DEFAULT_FG &&
         bgIdx == TerminalCell.DEFAULT_BG &&
         !bold &&
-        !inverse
+        !inverse &&
+        !underline
 
       if (isDefaultRun) {
         for (c in runStart until runEnd) append(line[c].ch)
       } else {
-        val fg = ansiPalette.getOrNull(fgIdx) ?: TerminalDefaultFgColor
-        val bg = ansiPalette.getOrNull(bgIdx) ?: Color.Transparent
+        val fg = xterm256Color(fgIdx) ?: TerminalDefaultFgColor
+        val bg = xterm256Color(bgIdx) ?: Color.Transparent
         val effectiveFg = if (firstCursor || inverse) TerminalCursorFgColor else fg
         val effectiveBg = when {
           firstCursor -> TerminalCursorBgColor
@@ -336,6 +381,7 @@ internal fun renderLinesToAnnotatedString(
             color = effectiveFg,
             background = effectiveBg,
             fontWeight = if (bold) FontWeight.Bold else FontWeight.Normal,
+            textDecoration = if (underline) TextDecoration.Underline else TextDecoration.None,
           )
         )
         for (c in runStart until runEnd) append(line[c].ch)

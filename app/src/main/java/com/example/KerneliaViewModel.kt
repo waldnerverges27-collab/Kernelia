@@ -1,6 +1,9 @@
 package com.example
 
 import android.app.Application
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.cartridge.AlpineInstallProgress
@@ -47,6 +50,9 @@ data class TerminalUiState(
   val snapshot: TerminalSnapshot = Vt100Emulator().snapshot(),
   val ctrlArmed: Boolean = false,
   val altArmed: Boolean = false,
+  val preferBash: Boolean = false,
+  val hasBashAvailable: Boolean = false,
+  val fontSizeSp: Int = 13,
 )
 
 data class OpenFileEditorState(
@@ -112,7 +118,15 @@ class KerneliaViewModel @JvmOverloads constructor(
   private var activeSession: PtySession? = null
   private var readerJob: Job? = null
 
-  private val _uiState = MutableStateFlow(KerneliaUiState())
+  private val prefs = application.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+  private val _uiState = MutableStateFlow(
+    KerneliaUiState(
+      terminal = TerminalUiState(
+        fontSizeSp = prefs.getInt(KEY_TERMINAL_FONT_SP, DEFAULT_TERMINAL_FONT_SP)
+          .coerceIn(MIN_TERMINAL_FONT_SP, MAX_TERMINAL_FONT_SP),
+      )
+    )
+  )
   val uiState: StateFlow<KerneliaUiState> = _uiState.asStateFlow()
 
   init {
@@ -130,11 +144,14 @@ class KerneliaViewModel @JvmOverloads constructor(
       } else {
         list.firstOrNull()?.id ?: "base-0.1.0"
       }
+      val activeObj = list.firstOrNull { it.id == activeId } ?: list.firstOrNull()
+      val bashAvailable = activeObj?.let { repository.hasBashInstalled(it) } ?: false
       state.copy(
         cartridges = list,
         activeCartridgeId = activeId,
         isAlpineInstalled = alpineReady,
         alpineVersion = alpineVer,
+        terminal = state.terminal.copy(hasBashAvailable = bashAvailable),
       )
     }
     refreshFiles()
@@ -187,12 +204,19 @@ class KerneliaViewModel @JvmOverloads constructor(
   }
 
   fun selectCartridge(id: String) {
-    _uiState.update { it.copy(activeCartridgeId = id) }
+    _uiState.update { state ->
+      val target = state.cartridges.firstOrNull { it.id == id }
+      val bashAvailable = target?.let { repository.hasBashInstalled(it) } ?: false
+      state.copy(
+        activeCartridgeId = id,
+        terminal = state.terminal.copy(hasBashAvailable = bashAvailable),
+      )
+    }
     refreshFiles("/")
   }
 
-  fun cloneBase(name: String) {
-    val created = repository.cloneBase(name)
+  fun cloneBase(name: String, source: CartridgeInfo? = null) {
+    val created = repository.cloneFromCartridge(source, name)
     refreshCartridges()
     selectCartridge(created.id)
   }
@@ -237,9 +261,13 @@ class KerneliaViewModel @JvmOverloads constructor(
     }
 
     viewModelScope.launch {
-      val preferred = repository.preferredShellExecutable(target)
+      val preferBash = _uiState.value.terminal.preferBash
+      val preferred = repository.preferredShellExecutable(target, preferBash = preferBash)
+      val bashSelected = preferBash && preferred.endsWith("/bash")
       val cwd = repository.resolveWorkingDir(target)
-      val env = repository.buildEnvironment(target)
+      val env = repository.buildEnvironment(target).toMutableMap().apply {
+        put("SHELL", if (bashSelected) "/bin/bash" else "/bin/sh")
+      }
       val cols = emulator.cols
       val rows = emulator.rows
 
@@ -252,6 +280,7 @@ class KerneliaViewModel @JvmOverloads constructor(
           rows = rows,
           allowFallbackShell = true,
           asInteractiveShell = true,
+          virtualExePath = if (bashSelected) "/bin/bash" else null,
         )
       }
 
@@ -306,6 +335,10 @@ class KerneliaViewModel @JvmOverloads constructor(
 
   fun runElfEntry(entry: VirtualFileEntry) {
     val target = _uiState.value.activeCartridge ?: return
+    if (entry.isExecutableScript && !entry.isExecutableElf) {
+      runScriptVirtualPath(entry.virtualPath)
+      return
+    }
     val physical = repository.resolvePhysicalFile(target, entry.virtualPath) ?: return
     val resolved = runCatching { physical.canonicalFile }.getOrDefault(physical)
 
@@ -382,6 +415,12 @@ class KerneliaViewModel @JvmOverloads constructor(
     }
   }
 
+  fun runScriptVirtualPath(virtualPath: String) {
+    val target = _uiState.value.activeCartridge ?: return
+    val quoted = "'" + virtualPath.replace("'", "'\"'\"'") + "'"
+    runCommandInTerminal(target, "chmod +x $quoted 2>/dev/null; $quoted")
+  }
+
   private fun startReaderLoop(session: PtySession) {
     val dirtySignal = Channel<Unit>(Channel.CONFLATED)
     readerJob = viewModelScope.launch(Dispatchers.IO) {
@@ -456,6 +495,22 @@ class KerneliaViewModel @JvmOverloads constructor(
 
   fun toggleAlt() {
     _uiState.update { it.copy(terminal = it.terminal.copy(altArmed = !it.terminal.altArmed)) }
+  }
+
+  fun toggleShellFlavor() {
+    val nextPreferBash = !_uiState.value.terminal.preferBash
+    _uiState.update { it.copy(terminal = it.terminal.copy(preferBash = nextPreferBash)) }
+    if (_uiState.value.terminal.isRunning || _uiState.value.terminal.isStarting) {
+      startTerminal()
+    }
+  }
+
+  fun adjustTerminalFontSize(deltaSp: Int) {
+    val nextSize = (_uiState.value.terminal.fontSizeSp + deltaSp)
+      .coerceIn(MIN_TERMINAL_FONT_SP, MAX_TERMINAL_FONT_SP)
+    if (nextSize == _uiState.value.terminal.fontSizeSp) return
+    prefs.edit().putInt(KEY_TERMINAL_FONT_SP, nextSize).apply()
+    _uiState.update { it.copy(terminal = it.terminal.copy(fontSizeSp = nextSize)) }
   }
 
   fun resizeTerminal(cols: Int, rows: Int) {
@@ -561,6 +616,57 @@ class KerneliaViewModel @JvmOverloads constructor(
     val active = _uiState.value.activeCartridge ?: return
     repository.deleteEntry(active, entry.virtualPath)
     refreshCartridges()
+  }
+
+  fun importHostUri(uri: Uri) {
+    val active = _uiState.value.activeCartridge ?: return
+    val currentDir = CartridgeRepository.normalizeVirtualPath(_uiState.value.files.currentDir)
+    viewModelScope.launch {
+      val result = runCatching {
+        withContext(Dispatchers.IO) {
+          val resolver = getApplication<Application>().contentResolver
+          var displayName: String? = null
+          resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+              val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+              if (idx >= 0) displayName = cursor.getString(idx)
+            }
+          }
+          val safeName = (displayName ?: "archivo_${System.currentTimeMillis() % 10000}")
+            .trim()
+            .replace('/', '_')
+            .replace('\\', '_')
+            .ifEmpty { "importado.bin" }
+          val bytes = resolver.openInputStream(uri)?.use { input ->
+            val maxBytes = 32 * 1024 * 1024
+            val raw = input.readBytes()
+            require(raw.size <= maxBytes) { "Archivo supera el límite de 32 MB" }
+            raw
+          } ?: error("No se pudo abrir el archivo seleccionado")
+          val vPath = CartridgeRepository.joinVirtualPath(currentDir, safeName)
+          repository.writeBytes(active, vPath, bytes)
+          vPath to bytes.size
+        }
+      }
+      result.onSuccess { (vPath, sizeBytes) ->
+        refreshCartridges()
+        _uiState.update {
+          it.copy(
+            files = it.files.copy(
+              statusMessage = "Importado $vPath ($sizeBytes B)",
+            )
+          )
+        }
+      }.onFailure { err ->
+        _uiState.update {
+          it.copy(
+            files = it.files.copy(
+              statusMessage = "Error al importar: ${err.message ?: "desconocido"}",
+            )
+          )
+        }
+      }
+    }
   }
 
   // --- Packages (Fase 6: apk-tools over COW) ---
@@ -696,5 +802,13 @@ class KerneliaViewModel @JvmOverloads constructor(
   override fun onCleared() {
     super.onCleared()
     stopTerminalSession()
+  }
+
+  companion object {
+    const val MIN_TERMINAL_FONT_SP = 10
+    const val DEFAULT_TERMINAL_FONT_SP = 13
+    const val MAX_TERMINAL_FONT_SP = 18
+    private const val PREFS_NAME = "kernelia_prefs"
+    private const val KEY_TERMINAL_FONT_SP = "terminal_font_sp"
   }
 }

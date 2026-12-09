@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.dp
 import com.example.PackagesUiState
 import com.example.cartridge.AlpinePackageParser
 import com.example.cartridge.InstalledApkPackage
+import java.util.Locale
 
 @Composable
 fun PackagesDialog(
@@ -278,8 +279,9 @@ private fun InstalledPackageRow(
           horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
           Text(pkg.name, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+          val sizeLabel = formatPackageSize(pkg.installedSizeBytes)
           Text(
-            pkg.version,
+            text = if (sizeLabel != null) "${pkg.version} · $sizeLabel" else pkg.version,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -319,3 +321,13 @@ private fun InstalledPackageRow(
     }
   }
 }
+
+private fun formatPackageSize(bytes: Long): String? {
+  if (bytes <= 0L) return null
+  return when {
+    bytes < 1024L -> "$bytes B"
+    bytes < 1024L * 1024L -> "${bytes / 1024L} KB"
+    else -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+  }
+}
+

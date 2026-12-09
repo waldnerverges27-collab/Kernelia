@@ -31,6 +31,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -78,13 +79,14 @@ fun CartridgesScreen(
   onOpenFiles: (CartridgeInfo) -> Unit,
   onOpenPackages: (CartridgeInfo) -> Unit,
   onInspectCowChanges: (CartridgeInfo) -> Unit,
-  onCloneBase: (String) -> Unit,
+  onCloneBase: (String, CartridgeInfo?) -> Unit,
   onResetClone: (CartridgeInfo) -> Unit,
   onDeleteClone: (CartridgeInfo) -> Unit,
   modifier: Modifier = Modifier,
 ) {
   var showCloneDialog by remember { mutableStateOf(false) }
   var cloneName by remember { mutableStateOf("pruebas") }
+  var cloneSource by remember { mutableStateOf<CartridgeInfo?>(null) }
   var showCustomUrlDialog by remember { mutableStateOf(false) }
   var customUrl by remember {
     mutableStateOf("https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz")
@@ -165,13 +167,32 @@ fun CartridgesScreen(
   if (showCloneDialog) {
     AlertDialog(
       onDismissRequest = { showCloneDialog = false },
-      title = { Text("Clonar cartucho base (COW)") },
+      title = { Text("Clonar cartucho (COW)") },
       text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
           Text(
-            "Crea una instancia aislada al instante usando capas lower/upper y whiteouts .wh.* sin duplicar el rootfs base.",
+            "Crea una instancia aislada usando el cartucho base o duplicando la capa upper de un clon existente.",
             style = MaterialTheme.typography.bodyMedium,
           )
+          if (cartridges.size > 1) {
+            Text(
+              text = "Origen del clon:",
+              style = MaterialTheme.typography.labelMedium,
+              color = MaterialTheme.colorScheme.secondary,
+            )
+            androidx.compose.foundation.lazy.LazyRow(
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              items(cartridges, key = { it.id }) { candidate ->
+                val selected = (cloneSource?.id ?: cartridges.firstOrNull()?.id) == candidate.id
+                FilterChip(
+                  selected = selected,
+                  onClick = { cloneSource = if (candidate.isBase) null else candidate },
+                  label = { Text(candidate.name, style = MaterialTheme.typography.labelSmall) },
+                )
+              }
+            }
+          }
           OutlinedTextField(
             value = cloneName,
             onValueChange = { cloneName = it },
@@ -184,7 +205,7 @@ fun CartridgesScreen(
       confirmButton = {
         Button(
           onClick = {
-            onCloneBase(cloneName)
+            onCloneBase(cloneName, cloneSource)
             showCloneDialog = false
           },
           modifier = Modifier.testTag("confirm_clone_button"),

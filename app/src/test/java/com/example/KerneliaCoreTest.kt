@@ -7,13 +7,22 @@ import com.example.cartridge.VirtualReadResult
 import com.example.pty.Arm64ElfBuilder
 import com.example.pty.LaunchReport
 import com.example.pty.MemExecProbeEntry
+import android.view.KeyEvent as AndroidKeyEvent
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.KeyEvent as ComposeKeyEvent
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextDecoration
 import com.example.terminal.Vt100Emulator
 import com.example.ui.screens.TERMINAL_INPUT_SENTINEL
 import com.example.ui.screens.computeTerminalBufferEdit
+import com.example.ui.screens.handleTerminalHardwareKey
+import com.example.ui.screens.renderVisibleText
+import com.example.ui.screens.xterm256Color
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -96,6 +105,39 @@ class KerneliaCoreTest {
 
       repo.revertUpperEntry(clone, "/etc/newfile")
       assertTrue(repo.readMergedFile(clone, "/etc/newfile") is VirtualReadResult.BinaryOrError)
+    } finally {
+      tempRoot.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun cartridgeCow_cloneFromExistingClone_copiesUpperAndDetectsBash() {
+    val tempRoot = Files.createTempDirectory("kernelia_branch_test").toFile()
+    try {
+      val repo = CartridgeRepository(baseDir = tempRoot)
+      repo.ensureBaseAssembled()
+      val devClone = repo.cloneBase("dev")
+      repo.writeFile(devClone, "/etc/hostname", "dev-host\n")
+      repo.deleteEntry(devClone, "/root/bienvenida.txt")
+
+      val bashUpper = File(devClone.upperPath!!, "bin/bash").apply {
+        parentFile?.mkdirs()
+        writeBytes(Arm64ElfBuilder.buildHelloWorldElf())
+      }
+      assertTrue(bashUpper.exists())
+      assertTrue(repo.hasBashInstalled(devClone))
+      assertEquals(bashUpper.absolutePath, repo.preferredShellExecutable(devClone, preferBash = true))
+
+      val branched = repo.cloneFromCartridge(devClone, "branch")
+      val branchedHostname = repo.readMergedFile(branched, "/etc/hostname") as VirtualReadResult.Text
+      assertEquals("dev-host\n", branchedHostname.content)
+      assertTrue(repo.readMergedFile(branched, "/root/bienvenida.txt") is VirtualReadResult.BinaryOrError)
+      assertTrue(repo.hasBashInstalled(branched))
+
+      // Mutating branch must not mutate devClone
+      repo.writeFile(branched, "/etc/hostname", "branch-host\n")
+      val devAfter = repo.readMergedFile(devClone, "/etc/hostname") as VirtualReadResult.Text
+      assertEquals("dev-host\n", devAfter.content)
     } finally {
       tempRoot.deleteRecursively()
     }
@@ -235,6 +277,115 @@ class KerneliaCoreTest {
   }
 
   @Test
+  fun vt100Emulator_supports256ColorsRgbUnderlineScrollAndTuiModes() {
+    val vt = Vt100Emulator(initialCols = 20, initialRows = 4)
+
+    // 256-color fg (196) + bg (236) + underline (SGR 4 -> SGR 24)
+    vt.feedText("\u001b[38;5;196;48;5;236;4mX\u001b[24mY")
+    // RGB truecolor fg (255, 0, 0) maps to xterm-256 red (196)
+    vt.feedText("\u001b[38;2;255;0;0mR\u001b[0m")
+
+    val colorSnap = vt.snapshot()
+    val row0 = colorSnap.visibleLines[0]
+    assertEquals('X', row0[0].ch)
+    assertEquals(196, row0[0].fgColorIndex)
+    assertEquals(236, row0[0].bgColorIndex)
+    assertTrue(row0[0].underline)
+
+    assertEquals('Y', row0[1].ch)
+    assertFalse(row0[1].underline)
+
+    assertEquals('R', row0[2].ch)
+    assertEquals(196, row0[2].fgColorIndex)
+
+    // Cursor visibility (?25l / ?25h) & DECCKM application cursor keys (?1h / ?1l)
+    vt.feedText("\u001b[?25l\u001b[?1h")
+    val tuiSnap = vt.snapshot()
+    assertFalse(tuiSnap.cursorVisible)
+    assertTrue(tuiSnap.applicationCursorKeys)
+
+    vt.feedText("\u001b[?25h\u001b[?1l")
+    val normalSnap = vt.snapshot()
+    assertTrue(normalSnap.cursorVisible)
+    assertFalse(normalSnap.applicationCursorKeys)
+
+    // Scroll Up (CSI S) and Scroll Down (CSI T)
+    vt.feedText("\u001b[2J\u001b[1;1HL0\r\nL1\r\nL2\r\nL3")
+    vt.feedText("\u001b[1S")
+    val afterScrollUp = vt.snapshot()
+    assertEquals(
+      listOf("L1", "L2", "L3", ""),
+      afterScrollUp.visibleLines.map { row -> row.joinToString("") { it.ch.toString() }.trimEnd() },
+    )
+    assertEquals(1, afterScrollUp.scrollbackCount)
+
+    vt.feedText("\u001b[1T")
+    val afterScrollDown = vt.snapshot()
+    assertEquals(
+      listOf("", "L1", "L2", "L3"),
+      afterScrollDown.visibleLines.map { row -> row.joinToString("") { it.ch.toString() }.trimEnd() },
+    )
+  }
+
+  @Test
+  fun terminalRenderer_renders256ColorsUnderlineHiddenCursorAndHardwareKeys() {
+    // 1. xterm-256 palette mapping
+    assertNotNull(xterm256Color(0))
+    assertEquals(Color(0xFF000000), xterm256Color(16))
+    assertEquals(Color(0xFFFF0000), xterm256Color(196))
+    assertEquals(Color(0xFFFFFFFF), xterm256Color(231))
+    assertEquals(Color(8, 8, 8), xterm256Color(232))
+    assertEquals(Color(238, 238, 238), xterm256Color(255))
+    assertNull(xterm256Color(-1))
+    assertNull(xterm256Color(256))
+
+    // 2. Render underline & hidden cursor
+    val vt = Vt100Emulator(initialCols = 12, initialRows = 4)
+    vt.feedText("\u001b[38;5;196;4mhi\u001b[0m\u001b[?25l")
+    val snap = vt.snapshot()
+    val rendered = renderVisibleText(snap)
+    assertTrue(rendered.text.startsWith("hi"))
+    assertTrue(rendered.spanStyles.any { it.item.textDecoration == TextDecoration.Underline })
+    // Cursor is hidden, so only 1 span ("hi") should exist (no trailing cursor space span)
+    assertEquals(1, rendered.spanStyles.size)
+
+    // 3. Hardware keys: normal vs DECCKM application cursor mode + Page/Home/End/Delete
+    val sent = mutableListOf<String>()
+    fun dispatch(keyCode: Int, appCursor: Boolean) {
+      val handled = handleTerminalHardwareKey(
+        event = ComposeKeyEvent(AndroidKeyEvent(AndroidKeyEvent.ACTION_DOWN, keyCode)),
+        applicationCursorKeys = appCursor,
+        onSend = { sent.add(it) },
+        onPaste = {},
+      )
+      assertTrue(handled)
+    }
+
+    dispatch(AndroidKeyEvent.KEYCODE_DPAD_UP, appCursor = false)
+    dispatch(AndroidKeyEvent.KEYCODE_DPAD_UP, appCursor = true)
+    dispatch(AndroidKeyEvent.KEYCODE_MOVE_HOME, appCursor = false)
+    dispatch(AndroidKeyEvent.KEYCODE_MOVE_HOME, appCursor = true)
+    dispatch(AndroidKeyEvent.KEYCODE_MOVE_END, appCursor = true)
+    dispatch(AndroidKeyEvent.KEYCODE_FORWARD_DEL, appCursor = false)
+    dispatch(AndroidKeyEvent.KEYCODE_PAGE_UP, appCursor = false)
+    dispatch(AndroidKeyEvent.KEYCODE_PAGE_DOWN, appCursor = false)
+
+    assertEquals(
+      listOf(
+        "\u001b[A",
+        "\u001bOA",
+        "\u001b[H",
+        "\u001bOH",
+        "\u001bOF",
+        "\u001b[3~",
+        "\u001b[5~",
+        "\u001b[6~",
+      ),
+      sent,
+    )
+  }
+
+  @Test
   fun alpinePackageParser_tracksBaseAndClonePackages() {
     val tempRoot = Files.createTempDirectory("kernelia_pkg_test").toFile()
     try {
@@ -295,6 +446,62 @@ class KerneliaCoreTest {
 
       val disabled = com.example.cartridge.AlpinePackageParser.toggleCommunityRepo(enabled, enable = false)
       assertFalse(com.example.cartridge.AlpinePackageParser.isCommunityRepoEnabled(disabled))
+    } finally {
+      tempRoot.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun cartridgeFiles_detectsExecutableScriptWithoutFlaggingPlainTextOrElf() {
+    val tempRoot = Files.createTempDirectory("kernelia_script_test").toFile()
+    try {
+      val repo = CartridgeRepository(baseDir = tempRoot)
+      repo.ensureBaseAssembled()
+      val clone = repo.cloneBase("script-clon")
+      repo.writeFile(clone, "/root/run.sh", "#!/bin/sh\necho ok\n")
+      repo.writeFile(clone, "/root/notes.txt", "just plain notes\n")
+      val elfBytes = com.example.pty.Arm64ElfBuilder.buildHelloWorldElf()
+      File(clone.upperPath!!, "root/bin_tool").apply {
+        parentFile?.mkdirs()
+        writeBytes(elfBytes)
+      }
+
+      val entries = repo.listMergedDir(clone, "/root").associateBy { it.name }
+      val script = entries.getValue("run.sh")
+      val notes = entries.getValue("notes.txt")
+      val elf = entries.getValue("bin_tool")
+
+      assertTrue(script.isExecutableScript)
+      assertFalse(script.isExecutableElf)
+      assertFalse(notes.isExecutableScript)
+      assertFalse(notes.isExecutableElf)
+      assertFalse(elf.isExecutableScript)
+      assertTrue(elf.isExecutableElf)
+    } finally {
+      tempRoot.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun cartridgeWriteBytes_marksScriptsAndElfsExecutableAndClearsWhiteout() {
+    val tempRoot = Files.createTempDirectory("kernelia_writebytes_test").toFile()
+    try {
+      val repo = CartridgeRepository(baseDir = tempRoot)
+      repo.ensureBaseAssembled()
+      val clone = repo.cloneBase("import-clon")
+      repo.writeFile(repo.listCartridges().first(), "/etc/sample.sh", "#!/bin/sh\necho base\n")
+      val upperRoot = File(clone.upperPath!!)
+      repo.deleteEntry(clone, "/etc/sample.sh")
+      assertTrue(File(upperRoot, "etc/.wh.sample.sh").exists())
+
+      repo.writeBytes(clone, "/etc/sample.sh", "#!/bin/sh\necho imported\n".toByteArray())
+      val importedScript = File(upperRoot, "etc/sample.sh")
+      assertTrue(importedScript.exists())
+      assertTrue(importedScript.canExecute())
+      assertFalse(File(upperRoot, "etc/.wh.sample.sh").exists())
+
+      repo.writeBytes(clone, "/root/hello_bin", com.example.pty.Arm64ElfBuilder.buildHelloWorldElf())
+      assertTrue(File(upperRoot, "root/hello_bin").canExecute())
     } finally {
       tempRoot.deleteRecursively()
     }
@@ -443,6 +650,30 @@ class KerneliaCoreTest {
       )
       assertTrue(File(baseRootfs, "etc/resolv.conf").readText().contains("8.8.8.8"))
       assertTrue(File(baseRootfs, "etc/hosts").readText().contains("kernelia"))
+    } finally {
+      tempRoot.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun cartridgeBase_provisionsPasswdGroupAndShellsWithoutOverwriting() {
+    val tempRoot = Files.createTempDirectory("kernelia_passwd_test").toFile()
+    try {
+      val repo = CartridgeRepository(baseDir = tempRoot)
+      repo.ensureBaseAssembled()
+      val baseRootfs = repo.baseRootfsDir()
+      val passwdFile = File(baseRootfs, "etc/passwd")
+      val groupFile = File(baseRootfs, "etc/group")
+      val shellsFile = File(baseRootfs, "etc/shells")
+
+      assertTrue(passwdFile.readText().contains("root:x:0:0:root:/root:/bin/sh"))
+      assertTrue(groupFile.readText().contains("root:x:0:"))
+      assertTrue(shellsFile.readText().contains("/bin/sh"))
+
+      // Custom / Alpine passwd should be preserved across ensureBaseAssembled()
+      passwdFile.writeText("root:x:0:0:root:/root:/bin/ash\nalpine:x:1000:1000::/home/alpine:/bin/ash\n")
+      repo.ensureBaseAssembled()
+      assertTrue(passwdFile.readText().contains("alpine:x:1000:1000"))
     } finally {
       tempRoot.deleteRecursively()
     }

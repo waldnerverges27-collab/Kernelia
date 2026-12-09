@@ -11,6 +11,7 @@ data class TerminalCell(
   val bgColorIndex: Int = DEFAULT_BG,
   val bold: Boolean = false,
   val inverse: Boolean = false,
+  val underline: Boolean = false,
 ) {
   companion object {
     const val DEFAULT_FG = -1
@@ -30,6 +31,8 @@ data class TerminalSnapshot(
   val scrollbackLines: List<List<TerminalCell>> = emptyList(),
   val scrollbackRevision: Long = 0L,
   val isAltScreen: Boolean = false,
+  val cursorVisible: Boolean = true,
+  val applicationCursorKeys: Boolean = false,
 ) {
   fun toPlainText(): String {
     val combined = if (isAltScreen) visibleLines else (scrollbackLines + visibleLines)
@@ -63,6 +66,9 @@ class Vt100Emulator(
   private var bgIndex = TerminalCell.DEFAULT_BG
   private var bold = false
   private var inverse = false
+  private var underline = false
+  private var cursorVisible = true
+  private var applicationCursorKeys = false
   private var revision = 0L
   private var scrollbackRevision = 0L
 
@@ -158,6 +164,8 @@ class Vt100Emulator(
     scrollbackRevision++
     inAltScreen = false
     primaryScreenBackup = null
+    cursorVisible = true
+    applicationCursorKeys = false
     screen = MutableList(rows) { blankLine(cols) }
     scrollTop = 0
     scrollBottom = rows - 1
@@ -178,6 +186,8 @@ class Vt100Emulator(
     scrollbackLines = if (inAltScreen) emptyList() else cachedScrollback,
     scrollbackRevision = if (inAltScreen) -1L else scrollbackRevision,
     isAltScreen = inAltScreen,
+    cursorVisible = cursorVisible,
+    applicationCursorKeys = applicationCursorKeys,
   )
 
   private fun processChar(ch: Char) {
@@ -268,6 +278,7 @@ class Vt100Emulator(
       bgColorIndex = bgIndex,
       bold = bold,
       inverse = inverse,
+      underline = underline,
     )
     cursorCol++
   }
@@ -331,9 +342,12 @@ class Vt100Emulator(
     fun p(idx: Int, default: Int = 1): Int = params.getOrNull(idx)?.takeIf { it > 0 } ?: default
 
     if (isPrivate && (cmd == 'h' || cmd == 'l')) {
+      val enable = (cmd == 'h')
       for (mode in params) {
-        if (mode == 1049 || mode == 47 || mode == 1047) {
-          if (cmd == 'h') enterAltScreen() else exitAltScreen()
+        when (mode) {
+          1 -> applicationCursorKeys = enable
+          25 -> cursorVisible = enable
+          47, 1047, 1049 -> if (enable) enterAltScreen() else exitAltScreen()
         }
       }
       return
@@ -448,6 +462,28 @@ class Vt100Emulator(
           2 -> screen[cursorRow] = blankLine(cols)
         }
       }
+      'S' -> {
+        val n = p(0).coerceAtMost(scrollBottom - scrollTop + 1)
+        repeat(n) {
+          val evicted = screen.removeAt(scrollTop)
+          if (!inAltScreen && scrollTop == 0) {
+            scrollback.addLast(evicted.toList())
+            while (scrollback.size > maxScrollback) {
+              scrollback.removeFirst()
+            }
+            cachedScrollback = scrollback.toList()
+            scrollbackRevision++
+          }
+          screen.add(scrollBottom, blankLine(cols))
+        }
+      }
+      'T' -> {
+        val n = p(0).coerceAtMost(scrollBottom - scrollTop + 1)
+        repeat(n) {
+          screen.removeAt(scrollBottom)
+          screen.add(scrollTop, blankLine(cols))
+        }
+      }
       'm' -> applySgr(if (params.isEmpty()) listOf(0) else params)
     }
   }
@@ -458,20 +494,31 @@ class Vt100Emulator(
       when (val code = codes[i]) {
         0 -> resetAttrs()
         1 -> bold = true
+        4 -> underline = true
         7 -> inverse = true
         22 -> bold = false
+        24 -> underline = false
         27 -> inverse = false
         in 30..37 -> fgIndex = code - 30
         38 -> {
-          // Skip extended 256/truecolor params safely so colors don't desync
-          if (i + 1 < codes.size && codes[i + 1] == 5) i += 2
-          else if (i + 1 < codes.size && codes[i + 1] == 2) i += 4
+          if (i + 2 < codes.size && codes[i + 1] == 5) {
+            fgIndex = codes[i + 2].coerceIn(0, 255)
+            i += 2
+          } else if (i + 4 < codes.size && codes[i + 1] == 2) {
+            fgIndex = rgbToXterm256(codes[i + 2], codes[i + 3], codes[i + 4])
+            i += 4
+          }
         }
         39 -> fgIndex = TerminalCell.DEFAULT_FG
         in 40..47 -> bgIndex = code - 40
         48 -> {
-          if (i + 1 < codes.size && codes[i + 1] == 5) i += 2
-          else if (i + 1 < codes.size && codes[i + 1] == 2) i += 4
+          if (i + 2 < codes.size && codes[i + 1] == 5) {
+            bgIndex = codes[i + 2].coerceIn(0, 255)
+            i += 2
+          } else if (i + 4 < codes.size && codes[i + 1] == 2) {
+            bgIndex = rgbToXterm256(codes[i + 2], codes[i + 3], codes[i + 4])
+            i += 4
+          }
         }
         49 -> bgIndex = TerminalCell.DEFAULT_BG
         in 90..97 -> fgIndex = (code - 90) + 8
@@ -481,11 +528,22 @@ class Vt100Emulator(
     }
   }
 
+  private fun rgbToXterm256(r: Int, g: Int, b: Int): Int {
+    val rr = r.coerceIn(0, 255)
+    val gg = g.coerceIn(0, 255)
+    val bb = b.coerceIn(0, 255)
+    val r6 = (rr * 5 + 127) / 255
+    val g6 = (gg * 5 + 127) / 255
+    val b6 = (bb * 5 + 127) / 255
+    return 16 + (36 * r6) + (6 * g6) + b6
+  }
+
   private fun resetAttrs() {
     fgIndex = TerminalCell.DEFAULT_FG
     bgIndex = TerminalCell.DEFAULT_BG
     bold = false
     inverse = false
+    underline = false
   }
 
   private fun clearLineRange(row: Int, startCol: Int, endCol: Int) {

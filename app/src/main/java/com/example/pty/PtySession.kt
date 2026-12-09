@@ -178,7 +178,10 @@ class AndroidShellLauncher(
           }
           resolvedPref.name.contains("busybox", ignoreCase = true) ->
             arrayOf("sh", "-il")
-          else -> arrayOf("-il")
+          else -> {
+            if (!virtualExePath.isNullOrBlank()) arrayOf(virtualExePath, "-il")
+            else arrayOf("-il")
+          }
         }
         argv = prefixArgs + guestArgs
         mode = ShellEngineMode.KPTY_KEXEC_USERLAND

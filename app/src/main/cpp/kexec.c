@@ -37,6 +37,12 @@
 #ifndef AT_FLAGS
 #define AT_FLAGS 8
 #endif
+#ifndef AT_HWCAP
+#define AT_HWCAP 16
+#endif
+#ifndef AT_HWCAP2
+#define AT_HWCAP2 26
+#endif
 #ifndef R_AARCH64_RELATIVE
 #define R_AARCH64_RELATIVE 1027
 #endif
@@ -638,6 +644,8 @@ int main(int argc, char **argv, char **envp) {
       {AT_PHENT, main_elf.phentsize},
       {AT_PHNUM, main_elf.phnum},
       {AT_PAGESZ, (uintptr_t)sysconf(_SC_PAGESIZE)},
+      {AT_HWCAP, (uintptr_t)getauxval(AT_HWCAP)},
+      {AT_HWCAP2, (uintptr_t)getauxval(AT_HWCAP2)},
       {AT_BASE, at_base},
       {AT_FLAGS, 0},
       {AT_ENTRY, main_elf.entry},

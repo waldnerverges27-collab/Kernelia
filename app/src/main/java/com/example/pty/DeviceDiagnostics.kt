@@ -221,9 +221,11 @@ object DeviceDiagnostics {
     val probeScript = """
       set -e
       test "${'$'}(id -u)" = "0"
+      test "${'$'}(id -un 2>/dev/null || echo root)" = "root"
       if command -v stat >/dev/null 2>&1; then
         test "${'$'}(stat -c %u /etc)" = "0"
       fi
+      test -n "${'$'}(readlink /proc/self/exe 2>/dev/null || true)"
       cd /etc && test "${'$'}(pwd)" = "/etc"
       cd /etc/apk/.. && test "${'$'}(pwd)" = "/etc"
       cd /etc/. && test "${'$'}(pwd)" = "/etc"
@@ -234,7 +236,10 @@ object DeviceDiagnostics {
       echo "clon-diag" > /etc/hostname
       mkdir -p /tmp/k_rmdir_test && echo x > /tmp/k_rmdir_test/f && rm -rf /tmp/k_rmdir_test
       mkdir -p /etc/apk_opq_test && touch /etc/apk_opq_test/a && rm -rf /etc/apk_opq_test && mkdir -p /etc/apk_opq_test
+      ! ls -a /etc/apk_opq_test | grep -q '\.wh\.'
       rm -rf /etc/apk_opq_test
+      (cd /tmp && echo live > k_live_ls && ls -a | grep -q k_live_ls && rm -f k_live_ls)
+      chroot / true
       rm -f /etc/hosts
       apk --version >/dev/null
       test -f /etc/apk/repositories

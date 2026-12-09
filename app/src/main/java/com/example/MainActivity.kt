@@ -101,7 +101,12 @@ fun KerneliaApp(
               val selected = currentTab == tab
               NavigationBarItem(
                 selected = selected,
-                onClick = { currentTab = tab },
+                onClick = {
+                  currentTab = tab
+                  if (tab == KerneliaTab.CARTRIDGES || tab == KerneliaTab.FILES) {
+                    viewModel.refreshCartridges()
+                  }
+                },
                 icon = {
                   Icon(
                     imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
@@ -137,7 +142,12 @@ fun KerneliaApp(
               val selected = currentTab == tab
               NavigationRailItem(
                 selected = selected,
-                onClick = { currentTab = tab },
+                onClick = {
+                  currentTab = tab
+                  if (tab == KerneliaTab.CARTRIDGES || tab == KerneliaTab.FILES) {
+                    viewModel.refreshCartridges()
+                  }
+                },
                 icon = {
                   Icon(
                     imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
@@ -172,7 +182,7 @@ fun KerneliaApp(
             },
             onOpenPackages = { cartridge -> viewModel.openPackages(cartridge) },
             onInspectCowChanges = { cartridge -> viewModel.openCowChanges(cartridge) },
-            onCloneBase = { name -> viewModel.cloneBase(name) },
+            onCloneBase = { name, source -> viewModel.cloneBase(name, source) },
             onResetClone = { viewModel.resetClone(it) },
             onDeleteClone = { viewModel.deleteClone(it) },
             modifier = Modifier.weight(1f),
@@ -185,6 +195,9 @@ fun KerneliaApp(
             onSendInput = { viewModel.sendInput(it) },
             onToggleCtrl = { viewModel.toggleCtrl() },
             onToggleAlt = { viewModel.toggleAlt() },
+            onToggleShell = { viewModel.toggleShellFlavor() },
+            onZoomOut = { viewModel.adjustTerminalFontSize(-1) },
+            onZoomIn = { viewModel.adjustTerminalFontSize(1) },
             onResize = { cols, rows -> viewModel.resizeTerminal(cols, rows) },
             onClear = { viewModel.clearTerminal() },
             onOpenPackages = { viewModel.openPackages() },
@@ -201,10 +214,15 @@ fun KerneliaApp(
               viewModel.runElfEntry(entry)
               currentTab = KerneliaTab.TERMINAL
             },
+            onRunScriptPath = { vPath ->
+              viewModel.runScriptVirtualPath(vPath)
+              currentTab = KerneliaTab.TERMINAL
+            },
             onCloseFile = { viewModel.closeOpenFile() },
             onSaveFile = { viewModel.saveOpenFile(it) },
             onCreateEntry = { name, isDir -> viewModel.createEntry(name, isDir) },
             onDeleteEntry = { viewModel.deleteFileEntry(it) },
+            onImportUri = { uri -> viewModel.importHostUri(uri) },
             modifier = Modifier.weight(1f),
           )
 

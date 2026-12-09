@@ -53,6 +53,18 @@ class CartridgeRepository(
       "127.0.0.1 localhost kernelia\n::1 localhost kernelia\n"
     )
     writeIfMissing(
+      File(baseRootfs, "etc/passwd"),
+      "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/:/sbin/nologin\n"
+    )
+    writeIfMissing(
+      File(baseRootfs, "etc/group"),
+      "root:x:0:\ntty:x:5:\nnobody:x:65534:\n"
+    )
+    writeIfMissing(
+      File(baseRootfs, "etc/shells"),
+      "/bin/sh\n/bin/ash\n/bin/bash\n"
+    )
+    writeIfMissing(
       File(baseRootfs, "root/bienvenida.txt"),
       "Bienvenido a Kernelia (cartucho base-0.1.0).\n" +
         "Los clones usan capas COW (upper + lower + whiteouts .wh.*).\n" +
@@ -126,7 +138,28 @@ class CartridgeRepository(
     return if (lowerFile.exists()) lowerFile else null
   }
 
-  fun preferredShellExecutable(cartridge: CartridgeInfo? = null): String {
+  fun hasBashInstalled(cartridge: CartridgeInfo? = null): Boolean {
+    val bashFile = if (cartridge != null) {
+      resolvePhysicalFile(cartridge, "/bin/bash")
+    } else {
+      File(baseRootfs, "bin/bash").takeIf { it.exists() }
+    } ?: return false
+    val resolved = runCatching { bashFile.canonicalFile }.getOrDefault(bashFile)
+    return com.example.pty.Arm64ElfBuilder.isElf64Aarch64(resolved)
+  }
+
+  fun preferredShellExecutable(
+    cartridge: CartridgeInfo? = null,
+    preferBash: Boolean = false,
+  ): String {
+    if (preferBash && cartridge != null) {
+      resolvePhysicalFile(cartridge, "/bin/bash")?.let { bashFile ->
+        val resolved = runCatching { bashFile.canonicalFile }.getOrDefault(bashFile)
+        if (com.example.pty.Arm64ElfBuilder.isElf64Aarch64(resolved)) {
+          return resolved.absolutePath
+        }
+      }
+    }
     val libBusybox = nativeLibDir?.let { File(it, "libbusybox.so") }
     if (libBusybox != null && libBusybox.exists()) {
       return libBusybox.absolutePath
@@ -178,7 +211,9 @@ class CartridgeRepository(
     return items
   }
 
-  fun cloneBase(rawName: String): CartridgeInfo {
+  fun cloneBase(rawName: String): CartridgeInfo = cloneFromCartridge(source = null, rawName = rawName)
+
+  fun cloneFromCartridge(source: CartridgeInfo?, rawName: String): CartridgeInfo {
     ensureBaseAssembled()
     val cleanName = rawName.trim()
       .lowercase(Locale.US)
@@ -195,11 +230,21 @@ class CartridgeRepository(
 
     val cloneDir = File(instanciasDir, candidateId).apply { mkdirs() }
     val upperDir = File(cloneDir, "upper").apply { mkdirs() }
+    if (source != null && !source.isBase) {
+      val sourceUpper = source.upperPath?.let { File(it) }
+      if (sourceUpper != null && sourceUpper.exists()) {
+        copyUpperTreePreservingSymlinks(sourceUpper, upperDir)
+      }
+    }
+    val (changes, whiteouts) = countUpperStats(upperDir)
     val created = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
     val meta = JSONObject().apply {
       put("id", candidateId)
       put("name", rawName.trim().ifEmpty { candidateId })
       put("baseId", baseCartridgeId)
+      if (source != null && !source.isBase) {
+        put("parentId", source.id)
+      }
       put("mode", "kfs-cow")
       put("createdAt", created)
     }
@@ -215,9 +260,28 @@ class CartridgeRepository(
       lowerPath = baseRootfs.absolutePath,
       upperPath = upperDir.absolutePath,
       createdAt = created,
-      upperChangesCount = 0,
-      whiteoutsCount = 0,
+      upperChangesCount = changes,
+      whiteoutsCount = whiteouts,
     )
+  }
+
+  private fun copyUpperTreePreservingSymlinks(srcDir: File, dstDir: File) {
+    dstDir.mkdirs()
+    val children = srcDir.listFiles() ?: return
+    for (child in children) {
+      val dst = File(dstDir, child.name)
+      val symTarget = runCatching { Os.readlink(child.absolutePath) }.getOrNull()
+      if (symTarget != null) {
+        runCatching { Os.symlink(symTarget, dst.absolutePath) }
+      } else if (child.isDirectory) {
+        copyUpperTreePreservingSymlinks(child, dst)
+      } else if (child.isFile) {
+        child.copyTo(dst, overwrite = true)
+        if (child.canExecute()) {
+          dst.setExecutable(true, false)
+        }
+      }
+    }
   }
 
   fun resetCloneUpper(cartridge: CartridgeInfo) {
@@ -294,13 +358,16 @@ class CartridgeRepository(
         } else {
           val vPath = joinVirtualPath(cleanRel, f.name)
           val existsInLower = !dirOpaqueBlocked && File(lowerDir, f.name).exists()
+          val isElf = !f.isDirectory && com.example.pty.Arm64ElfBuilder.isElf64Aarch64(f)
+          val isScript = !f.isDirectory && !isElf && hasShebangHeader(f)
           entriesMap[f.name] = VirtualFileEntry(
             name = f.name,
             virtualPath = vPath,
             isDirectory = f.isDirectory,
             sizeBytes = if (f.isFile) f.length() else 0L,
             origin = if (existsInLower) CowLayerOrigin.COPY_UP else CowLayerOrigin.UPPER,
-            isExecutableElf = !f.isDirectory && com.example.pty.Arm64ElfBuilder.isElf64Aarch64(f),
+            isExecutableElf = isElf,
+            isExecutableScript = isScript,
           )
         }
       }
@@ -311,13 +378,16 @@ class CartridgeRepository(
       lowerDir.listFiles()?.forEach { f ->
         if (f.name !in whiteouts && f.name !in entriesMap) {
           val vPath = joinVirtualPath(cleanRel, f.name)
+          val isElf = !f.isDirectory && com.example.pty.Arm64ElfBuilder.isElf64Aarch64(f)
+          val isScript = !f.isDirectory && !isElf && hasShebangHeader(f)
           entriesMap[f.name] = VirtualFileEntry(
             name = f.name,
             virtualPath = vPath,
             isDirectory = f.isDirectory,
             sizeBytes = if (f.isFile) f.length() else 0L,
             origin = CowLayerOrigin.LOWER,
-            isExecutableElf = !f.isDirectory && com.example.pty.Arm64ElfBuilder.isElf64Aarch64(f),
+            isExecutableElf = isElf,
+            isExecutableScript = isScript,
           )
         }
       }
@@ -417,6 +487,36 @@ class CartridgeRepository(
       clearWhiteout(targetRoot, cleanRel)
     }
     targetFile.writeText(content)
+    if (content.startsWith("#!")) {
+      targetFile.setExecutable(true, false)
+    }
+  }
+
+  fun writeBytes(cartridge: CartridgeInfo, virtualPath: String, bytes: ByteArray) {
+    val cleanRel = normalizeVirtualPath(virtualPath)
+    require(cleanRel.isNotEmpty()) { "Ruta vacía" }
+
+    val targetRoot = if (cartridge.isBase) {
+      File(cartridge.lowerPath)
+    } else {
+      File(cartridge.upperPath ?: cartridge.lowerPath)
+    }
+
+    val targetFile = File(targetRoot, cleanRel)
+    targetFile.parentFile?.mkdirs()
+    if (!cartridge.isBase) {
+      clearWhiteout(targetRoot, cleanRel)
+    }
+    targetFile.writeBytes(bytes)
+    val isShebang = bytes.size >= 2 && bytes[0] == '#'.code.toByte() && bytes[1] == '!'.code.toByte()
+    val isElf = bytes.size >= 4 &&
+      bytes[0] == 0x7F.toByte() &&
+      bytes[1] == 'E'.code.toByte() &&
+      bytes[2] == 'L'.code.toByte() &&
+      bytes[3] == 'F'.code.toByte()
+    if (isShebang || isElf) {
+      targetFile.setExecutable(true, false)
+    }
   }
 
   fun createDirectory(cartridge: CartridgeInfo, virtualPath: String) {
@@ -569,6 +669,17 @@ class CartridgeRepository(
       }
     }
     return changes to whiteouts
+  }
+
+  private fun hasShebangHeader(file: File): Boolean {
+    if (!file.isFile || file.length() < 3L || file.length() > 512 * 1024L) return false
+    return runCatching {
+      file.inputStream().use { input ->
+        val b0 = input.read()
+        val b1 = input.read()
+        b0 == '#'.code && b1 == '!'.code
+      }
+    }.getOrDefault(false)
   }
 
   private fun writeIfMissing(file: File, content: String) {
