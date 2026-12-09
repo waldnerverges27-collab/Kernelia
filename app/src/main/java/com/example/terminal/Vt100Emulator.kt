@@ -441,8 +441,14 @@ class Vt100Emulator(
       'J' -> {
         when (params.firstOrNull() ?: 0) {
           0 -> {
+            val clearAllFromTop = !inAltScreen && cursorRow == 0 && cursorCol == 0
             clearLineRange(cursorRow, cursorCol, cols)
             for (r in (cursorRow + 1) until rows) screen[r] = blankLine(cols)
+            if (clearAllFromTop && scrollback.isNotEmpty()) {
+              scrollback.clear()
+              cachedScrollback = emptyList()
+              scrollbackRevision++
+            }
           }
           1 -> {
             for (r in 0 until cursorRow) screen[r] = blankLine(cols)
@@ -452,6 +458,11 @@ class Vt100Emulator(
             for (r in 0 until rows) screen[r] = blankLine(cols)
             cursorCol = 0
             cursorRow = 0
+            if (!inAltScreen && scrollback.isNotEmpty()) {
+              scrollback.clear()
+              cachedScrollback = emptyList()
+              scrollbackRevision++
+            }
           }
         }
       }

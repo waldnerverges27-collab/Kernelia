@@ -113,7 +113,7 @@ object CartridgeArchive {
     )
   }
 
-  fun importCloneFromTarGz(
+  fun importCloneFromArchive(
     repository: CartridgeRepository,
     rawName: String,
     inputStream: InputStream,
@@ -122,10 +122,11 @@ object CartridgeArchive {
     val created = repository.cloneBase(cleanName)
     val upperDir = File(created.upperPath ?: created.rootPath)
     return try {
-      val stats = AlpineRootfsInstaller.extractTarGz(
+      val stats = AlpineRootfsInstaller.extractTarArchive(
         inputStream = inputStream,
         destRoot = upperDir,
       )
+      repository.promoteUpperToStandaloneDistroRootfs(created)
       val refreshed = repository.listCartridges().firstOrNull { it.id == created.id } ?: created
       CartridgeImportResult(cartridge = refreshed, stats = stats)
     } catch (t: Throwable) {
@@ -133,6 +134,16 @@ object CartridgeArchive {
       throw t
     }
   }
+
+  fun importCloneFromTarGz(
+    repository: CartridgeRepository,
+    rawName: String,
+    inputStream: InputStream,
+  ): CartridgeImportResult = importCloneFromArchive(
+    repository = repository,
+    rawName = rawName,
+    inputStream = inputStream,
+  )
 
   private fun readSymlinkTarget(file: File): String? {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

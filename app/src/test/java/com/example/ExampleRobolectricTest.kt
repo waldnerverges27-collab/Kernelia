@@ -78,6 +78,10 @@ class ExampleRobolectricTest {
       .performScrollToNode(hasTestTag("cartridge_card_laboratorio"))
     composeTestRule.onNodeWithTag("cartridge_card_laboratorio").assertIsDisplayed()
     composeTestRule.onNodeWithTag("inspect_cow_laboratorio").performClick()
+    composeTestRule.waitUntil(timeoutMillis = 3000) {
+      ShadowLooper.idleMainLooper()
+      vm.uiState.value.cowChanges.isOpen
+    }
     composeTestRule.waitForIdle()
     composeTestRule.onNodeWithTag("close_cow_changes_button").performClick()
     composeTestRule.waitForIdle()
@@ -243,11 +247,95 @@ class ExampleRobolectricTest {
     composeTestRule.waitForIdle()
     tempRoot.deleteRecursively()
   }
+
+  @Test
+  fun cuj_terminalThemes_and_visualPackageInstallerOverlay() {
+    val app = ApplicationProvider.getApplicationContext<Application>()
+    val tempRoot = File(app.filesDir, "robolectric_pkg_overlay_${System.nanoTime()}").apply { mkdirs() }
+    val repo = CartridgeRepository(baseDir = tempRoot)
+    val base = repo.ensureBaseAssembled()
+    repo.writeFile(base, "/etc/apk/repositories", "https://dl-cdn.alpinelinux.org/alpine/v3.21/main\n")
+    repo.writeFile(base, "/lib/apk/db/installed", "P:busybox\nV:1.37.0-r12\nT:Toolbox CLI\nI:942080\n\n")
+
+    val fakeLauncher = FakeShellLauncher()
+    val vm = KerneliaViewModel(app, repository = repo, launcher = fakeLauncher)
+
+    composeTestRule.setContent {
+      KerneliaApp(viewModel = vm)
+    }
+    composeTestRule.waitForIdle()
+
+    // Navigate to Terminal and switch color theme
+    composeTestRule.onNodeWithTag("nav_terminal").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("terminal_theme_button").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("terminal_theme_catppuccin").performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(com.example.terminal.TerminalColorTheme.CATPPUCCIN, vm.uiState.value.terminal.theme)
+
+    // Launch managed package operation via PackagesDialog and verify real-time Compose progress card
+    composeTestRule.onNodeWithTag("terminal_packages_button").performClick()
+    composeTestRule.waitUntil(timeoutMillis = 3000) {
+      ShadowLooper.idleMainLooper()
+      vm.uiState.value.packages.isOpen
+    }
+    composeTestRule.onNodeWithTag("packages_tab_catalog").performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("apk_package_input").performTextReplacement("nano")
+    composeTestRule.onNodeWithTag("apk_install_button").performClick()
+
+    composeTestRule.waitUntil(timeoutMillis = 3000) {
+      ShadowLooper.idleMainLooper()
+      vm.uiState.value.terminal.packageTask != null && fakeLauncher.hasActiveQueue()
+    }
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("package_progress_overlay").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("pkg_linear_progress").performScrollTo().assertIsDisplayed()
+
+    // Simulate real package manager output chunk reaching completion
+    fakeLauncher.emitOutput(
+      "(1/2) Installing ncurses-libs (6.5-r0)\r\n" +
+        "(2/2) Installing nano (8.3-r0)\r\n" +
+        "__KERNELIA_PKG_DONE:0__\r\n"
+    )
+    composeTestRule.waitUntil(timeoutMillis = 3000) {
+      ShadowLooper.idleMainLooper()
+      vm.uiState.value.terminal.packageTask?.status == com.example.terminal.PackageTaskStatus.SUCCEEDED
+    }
+    composeTestRule.waitForIdle()
+
+    // Technical install output must NOT pollute the main interactive terminal buffer
+    val terminalText = vm.uiState.value.terminal.snapshot.toPlainText()
+    assertTrue(!terminalText.contains("Installing ncurses-libs"))
+    assertTrue(!terminalText.contains("__KERNELIA_PKG_DONE"))
+
+    // Opening technical log must present a separate Compose dialog card
+    composeTestRule.onNodeWithTag("pkg_toggle_raw_log_button").performScrollTo().performClick()
+    composeTestRule.waitForIdle()
+    composeTestRule.onNodeWithTag("pkg_technical_log_dialog").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("pkg_technical_log_text").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("pkg_close_raw_log_button").performClick()
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("pkg_done_button").performScrollTo().assertIsDisplayed().performClick()
+    composeTestRule.waitForIdle()
+    assertEquals(null, vm.uiState.value.terminal.packageTask)
+    tempRoot.deleteRecursively()
+  }
 }
 
 private class FakeShellLauncher : ShellLauncher {
   var launchedCount = 0
   val writtenPayloads = CopyOnWriteArrayList<String>()
+  @Volatile
+  private var activeQueue: LinkedBlockingQueue<ByteArray>? = null
+
+  fun hasActiveQueue(): Boolean = activeQueue != null
+
+  fun emitOutput(text: String) {
+    activeQueue?.offer(text.toByteArray())
+  }
 
   override fun launch(
     preferredExecutable: String,
@@ -262,7 +350,10 @@ private class FakeShellLauncher : ShellLauncher {
   ): ShellLaunchOutcome {
     launchedCount++
     val queue = LinkedBlockingQueue<ByteArray>()
-    queue.offer("kernelia:/root$ ".toByteArray())
+    activeQueue = queue
+    if (asInteractiveShell) {
+      queue.offer("kernelia:/root$ ".toByteArray())
+    }
     val session = object : PtySession {
       private var alive = true
       override val mode = ShellEngineMode.KPTY_SYSTEM_SH

@@ -107,6 +107,12 @@ object AlpinePackageParser {
     AlpineMirrorPreset("leaseweb", "mirror.leaseweb.net", "https://mirror.leaseweb.net/alpine"),
   )
 
+  val pacmanMirrorPresets: List<AlpineMirrorPreset> = listOf(
+    AlpineMirrorPreset("arch-global", "mirror.archlinuxarm.org", "http://mirror.archlinuxarm.org"),
+    AlpineMirrorPreset("arch-us", "fl.us.mirror.archlinuxarm.org", "http://fl.us.mirror.archlinuxarm.org"),
+    AlpineMirrorPreset("arch-eu", "eu.mirror.archlinuxarm.org", "http://eu.mirror.archlinuxarm.org"),
+  )
+
   val quickBundles: List<PackageBundle> = listOf(
     PackageBundle(
       id = "esenciales",
@@ -152,6 +158,110 @@ object AlpinePackageParser {
     CuratedApkPackage("jq", "Procesador JSON rápido en línea", "Sistema"),
     CuratedApkPackage("ripgrep", "Buscador recursivo ultrarrápido", "Sistema"),
   )
+
+  private val aptQuickBundles: List<PackageBundle> = listOf(
+    PackageBundle(
+      id = "esenciales",
+      title = "Esenciales CLI",
+      subtitle = "Editor, descargas, bash y monitor",
+      packages = listOf("nano", "curl", "bash", "htop", "tmux", "file"),
+    ),
+    PackageBundle(
+      id = "python",
+      title = "Python Dev",
+      subtitle = "Python 3, pip, SQLite y Git",
+      packages = listOf("python3", "python3-pip", "git", "sqlite3"),
+    ),
+    PackageBundle(
+      id = "c-build",
+      title = "C/C++ Build",
+      subtitle = "build-essential, GCC, make y CMake",
+      packages = listOf("build-essential", "gcc", "make", "cmake"),
+    ),
+    PackageBundle(
+      id = "net-git",
+      title = "Red y Git",
+      subtitle = "OpenSSH, Git, cURL, jq y ripgrep",
+      packages = listOf("curl", "wget", "openssh-client", "git", "jq", "ripgrep"),
+    ),
+  )
+
+  private val pacmanQuickBundles: List<PackageBundle> = listOf(
+    PackageBundle(
+      id = "esenciales",
+      title = "Esenciales CLI",
+      subtitle = "Editor, descargas, bash y monitor",
+      packages = listOf("nano", "curl", "bash", "htop", "tmux", "file"),
+    ),
+    PackageBundle(
+      id = "python",
+      title = "Python Dev",
+      subtitle = "Python, pip, SQLite y Git",
+      packages = listOf("python", "python-pip", "git", "sqlite"),
+    ),
+    PackageBundle(
+      id = "c-build",
+      title = "C/C++ Build",
+      subtitle = "base-devel, GCC, make y CMake",
+      packages = listOf("base-devel", "gcc", "make", "cmake"),
+    ),
+    PackageBundle(
+      id = "net-git",
+      title = "Red y Git",
+      subtitle = "OpenSSH, Git, cURL, jq y ripgrep",
+      packages = listOf("curl", "wget", "openssh", "git", "jq", "ripgrep"),
+    ),
+  )
+
+  private val aptCuratedPackages: List<CuratedApkPackage> = listOf(
+    CuratedApkPackage("nano", "Editor de texto ligero para terminal", "Shell & Editores"),
+    CuratedApkPackage("vim", "Editor modal avanzado para código", "Shell & Editores"),
+    CuratedApkPackage("bash", "Shell GNU Bourne-Again completa", "Shell & Editores"),
+    CuratedApkPackage("tmux", "Multiplexor de sesiones en terminal", "Shell & Editores"),
+    CuratedApkPackage("curl", "Cliente HTTP/HTTPS y APIs desde CLI", "Red & Git"),
+    CuratedApkPackage("wget", "Descargas HTTP/FTP no interactivas", "Red & Git"),
+    CuratedApkPackage("git", "Control de versiones distribuido", "Red & Git"),
+    CuratedApkPackage("openssh-client", "Cliente SSH, SCP y SFTP", "Red & Git"),
+    CuratedApkPackage("python3", "Intérprete Python 3 ARM64", "Desarrollo"),
+    CuratedApkPackage("python3-pip", "Gestor de paquetes Python (pip)", "Desarrollo"),
+    CuratedApkPackage("build-essential", "Metapaquete compilación C/C++ Debian/Ubuntu", "Desarrollo"),
+    CuratedApkPackage("nodejs", "Entorno JavaScript V8 ARM64", "Desarrollo"),
+    CuratedApkPackage("htop", "Monitor interactivo de procesos", "Sistema"),
+    CuratedApkPackage("file", "Detector de tipos ELF y archivos", "Sistema"),
+    CuratedApkPackage("jq", "Procesador JSON rápido en línea", "Sistema"),
+    CuratedApkPackage("ripgrep", "Buscador recursivo ultrarrápido", "Sistema"),
+  )
+
+  private val pacmanCuratedPackages: List<CuratedApkPackage> = listOf(
+    CuratedApkPackage("nano", "Editor de texto ligero para terminal", "Shell & Editores"),
+    CuratedApkPackage("vim", "Editor modal avanzado para código", "Shell & Editores"),
+    CuratedApkPackage("bash", "Shell GNU Bourne-Again completa", "Shell & Editores"),
+    CuratedApkPackage("tmux", "Multiplexor de sesiones en terminal", "Shell & Editores"),
+    CuratedApkPackage("curl", "Cliente HTTP/HTTPS y APIs desde CLI", "Red & Git"),
+    CuratedApkPackage("wget", "Descargas HTTP/FTP no interactivas", "Red & Git"),
+    CuratedApkPackage("git", "Control de versiones distribuido", "Red & Git"),
+    CuratedApkPackage("openssh", "Suite cliente/servidor SSH, SCP y SFTP", "Red & Git"),
+    CuratedApkPackage("python", "Intérprete Python 3 ARM64", "Desarrollo"),
+    CuratedApkPackage("python-pip", "Gestor de paquetes Python (pip)", "Desarrollo"),
+    CuratedApkPackage("base-devel", "Grupo de compilación C/C++ Arch Linux", "Desarrollo"),
+    CuratedApkPackage("nodejs", "Entorno JavaScript V8 ARM64", "Desarrollo"),
+    CuratedApkPackage("htop", "Monitor interactivo de procesos", "Sistema"),
+    CuratedApkPackage("file", "Detector de tipos ELF y archivos", "Sistema"),
+    CuratedApkPackage("jq", "Procesador JSON rápido en línea", "Sistema"),
+    CuratedApkPackage("ripgrep", "Buscador recursivo ultrarrápido", "Sistema"),
+  )
+
+  fun quickBundlesFor(ecosystem: PackageEcosystem): List<PackageBundle> = when (ecosystem) {
+    PackageEcosystem.APT -> aptQuickBundles
+    PackageEcosystem.PACMAN -> pacmanQuickBundles
+    PackageEcosystem.APK, PackageEcosystem.NONE -> quickBundles
+  }
+
+  fun curatedPackagesFor(ecosystem: PackageEcosystem): List<CuratedApkPackage> = when (ecosystem) {
+    PackageEcosystem.APT -> aptCuratedPackages
+    PackageEcosystem.PACMAN -> pacmanCuratedPackages
+    PackageEcosystem.APK, PackageEcosystem.NONE -> curatedPackages
+  }
 
   fun parseApkWorld(worldText: String): Set<String> =
     worldText.lineSequence()
@@ -572,5 +682,142 @@ object AlpinePackageParser {
     }
     val nonBlank = updated.dropLastWhile { it.isBlank() }
     return nonBlank.joinToString("\n") + "\n"
+  }
+
+  fun setPacmanMirror(mirrorlistText: String, mirrorBaseUrl: String): String {
+    val cleanMirror = mirrorBaseUrl.trimEnd('/')
+    val serverLine = "Server = $cleanMirror/\$arch/\$repo"
+    if (mirrorlistText.isBlank()) {
+      return "$serverLine\n"
+    }
+    val lines = mirrorlistText.lines()
+    val filtered = lines.filterNot { line ->
+      val t = line.trim()
+      t == serverLine || t == "# $serverLine" || t == "#$serverLine"
+    }.dropLastWhile { it.isBlank() }
+    return (listOf(serverLine) + filtered).joinToString("\n") + "\n"
+  }
+
+  fun injectPacmanDisableSandbox(pacmanConfText: String): String {
+    if (pacmanConfText.isBlank()) {
+      return "[options]\nDisableSandbox\n"
+    }
+    val lines = pacmanConfText.lines().toMutableList()
+    var inOptions = false
+    var inserted = false
+    var hasActiveDisableSandbox = false
+    val out = mutableListOf<String>()
+
+    for (raw in lines) {
+      val trimmed = raw.trim()
+      if (trimmed.startsWith("[") && trimmed.endsWith("]")) {
+        if (inOptions && !hasActiveDisableSandbox && !inserted) {
+          out.add("DisableSandbox")
+          inserted = true
+        }
+        inOptions = trimmed.equals("[options]", ignoreCase = true)
+        out.add(raw)
+        continue
+      }
+      if (trimmed == "DisableSandbox") {
+        hasActiveDisableSandbox = true
+        out.add(raw)
+        continue
+      }
+      if (inOptions && (trimmed == "#DisableSandbox" || trimmed == "# DisableSandbox")) {
+        hasActiveDisableSandbox = true
+        inserted = true
+        out.add("DisableSandbox")
+        continue
+      }
+      if (inOptions && !trimmed.startsWith("#") && trimmed.startsWith("DownloadUser")) {
+        out.add("#$trimmed")
+        continue
+      }
+      out.add(raw)
+    }
+    if (!hasActiveDisableSandbox && !inserted) {
+      if (inOptions) {
+        out.add("DisableSandbox")
+      } else {
+        out.add("[options]")
+        out.add("DisableSandbox")
+      }
+    }
+    return out.dropLastWhile { it.isBlank() }.joinToString("\n") + "\n"
+  }
+
+  fun parseAptPackagesIndex(
+    packagesText: String,
+    repoTag: String = "apt",
+    maxEntries: Int = 3000,
+  ): List<CatalogApkPackage> {
+    if (packagesText.isBlank()) return emptyList()
+    val byName = linkedMapOf<String, CatalogApkPackage>()
+    var pkgName: String? = null
+    var pkgVersion = ""
+    var pkgDesc = ""
+    var pkgSize = 0L
+    var pkgSection = ""
+
+    fun flushStanza() {
+      val name = pkgName?.trim()
+      if (!name.isNullOrEmpty() && !byName.containsKey(name) && byName.size < maxEntries) {
+        byName[name] = CatalogApkPackage(
+          name = name,
+          version = pkgVersion,
+          description = pkgDesc,
+          installedSizeBytes = pkgSize,
+          origin = pkgSection,
+          license = "",
+          repoTag = repoTag,
+        )
+      }
+      pkgName = null
+      pkgVersion = ""
+      pkgDesc = ""
+      pkgSize = 0L
+      pkgSection = ""
+    }
+
+    for (line in packagesText.lineSequence()) {
+      if (line.isBlank()) {
+        flushStanza()
+        if (byName.size >= maxEntries) break
+        continue
+      }
+      val colon = line.indexOf(':')
+      if (colon <= 0) continue
+      val key = line.substring(0, colon).trim()
+      val value = line.substring(colon + 1).trim()
+      when (key) {
+        "Package" -> pkgName = value
+        "Version" -> pkgVersion = value
+        "Description" -> pkgDesc = value.lineSequence().firstOrNull().orEmpty()
+        "Installed-Size" -> pkgSize = (value.toLongOrNull() ?: 0L) * 1024L
+        "Section" -> pkgSection = value
+      }
+    }
+    flushStanza()
+    return byName.values.sortedBy { it.name.lowercase() }
+  }
+
+  fun parseOsPrettyName(osReleaseText: String): String? {
+    if (osReleaseText.isBlank()) return null
+    val kv = mutableMapOf<String, String>()
+    osReleaseText.lineSequence().forEach { raw ->
+      val trimmed = raw.trim()
+      if (trimmed.isEmpty() || trimmed.startsWith("#")) return@forEach
+      val eq = trimmed.indexOf('=')
+      if (eq > 0) {
+        val k = trimmed.substring(0, eq).trim()
+        val v = trimmed.substring(eq + 1).trim().trim('"', '\'')
+        kv[k] = v
+      }
+    }
+    kv["PRETTY_NAME"]?.takeIf { it.isNotBlank() }?.let { return it }
+    val name = kv["NAME"]?.takeIf { it.isNotBlank() } ?: return null
+    val ver = kv["VERSION_ID"]?.takeIf { it.isNotBlank() }
+    return if (ver != null && !name.contains(ver)) "$name $ver" else name
   }
 }

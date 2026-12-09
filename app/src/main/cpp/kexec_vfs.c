@@ -103,6 +103,30 @@ _Static_assert(sizeof(((struct utsname *)0)->nodename) == 65, "aarch64 utsname n
 #ifndef __NR_pkey_free
 #define __NR_pkey_free 290
 #endif
+#ifndef __NR_io_uring_setup
+#define __NR_io_uring_setup 425
+#endif
+#ifndef __NR_io_uring_enter
+#define __NR_io_uring_enter 426
+#endif
+#ifndef __NR_io_uring_register
+#define __NR_io_uring_register 427
+#endif
+#ifndef __NR_landlock_create_ruleset
+#define __NR_landlock_create_ruleset 444
+#endif
+#ifndef __NR_landlock_add_rule
+#define __NR_landlock_add_rule 445
+#endif
+#ifndef __NR_landlock_restrict_self
+#define __NR_landlock_restrict_self 446
+#endif
+#ifndef __NR_memfd_secret
+#define __NR_memfd_secret 447
+#endif
+#ifndef __NR_futex_waitv
+#define __NR_futex_waitv 449
+#endif
 #ifndef RENAME_NOREPLACE
 #define RENAME_NOREPLACE (1U << 0)
 #endif
@@ -820,8 +844,22 @@ static int resolve_virtual_cow(const KexecSupervisorConfig *cfg, const char *raw
   return 0;
 }
 
-static int resolve_child_path(const KexecSupervisorConfig *cfg, pid_t pid, int dirfd,
-                              const char *raw_path, int follow_last, VfsResolution *out) {
+static void apply_chroot_to_vpath(const TracedProc *proc, char *vpath, size_t vpath_sz) {
+  if (!proc || proc->virtual_chroot[0] == '\0' || strcmp(proc->virtual_chroot, "/") == 0) {
+    return;
+  }
+  size_t clen = strlen(proc->virtual_chroot);
+  if (strcmp(vpath, proc->virtual_chroot) == 0) {
+    snprintf(vpath, vpath_sz, "/");
+  } else if (strncmp(vpath, proc->virtual_chroot, clen) == 0 && vpath[clen] == '/') {
+    const char *rest = vpath + clen;
+    memmove(vpath, rest, strlen(rest) + 1);
+  }
+}
+
+static int resolve_child_path(const KexecSupervisorConfig *cfg, const TracedProc *proc, pid_t pid,
+                              int dirfd, const char *raw_path, int follow_last,
+                              VfsResolution *out) {
   memset(out, 0, sizeof(*out));
   if (!raw_path || raw_path[0] == '\0') {
     out->err_no = ENOENT;
@@ -839,9 +877,20 @@ static int resolve_child_path(const KexecSupervisorConfig *cfg, pid_t pid, int d
     }
     const char *v = raw_path;
     char dev_shm_v[512];
+    char chroot_v[1024];
     if (path_has_prefix(raw_path, "/dev/shm")) {
       snprintf(dev_shm_v, sizeof(dev_shm_v), "/tmp%s", raw_path + 8);
       v = dev_shm_v;
+    }
+    char phys_chk[512];
+    if (proc && proc->virtual_chroot[0] != '\0' && strcmp(proc->virtual_chroot, "/") != 0 &&
+        !phys_to_virtual(cfg, v, phys_chk, sizeof(phys_chk))) {
+      if (strcmp(v, "/") == 0) {
+        snprintf(chroot_v, sizeof(chroot_v), "%s", proc->virtual_chroot);
+      } else {
+        snprintf(chroot_v, sizeof(chroot_v), "%s%s", proc->virtual_chroot, v);
+      }
+      v = chroot_v;
     }
     return resolve_virtual_cow(cfg, v, follow_last, out);
   }
@@ -922,6 +971,11 @@ static int should_emulate_seccomp_syscall(unsigned long long nr, const struct us
                                           pid_t pid, const TracedProc *proc) {
   switch (nr) {
     case __NR_fchownat:
+      if (proc && proc->in_guest && cfg->has_vfs && cfg->fake_root) {
+        return 0; // Handled in handle_guest_syscall_entry with VFS path existence check
+      }
+      *out_ret = 0;
+      return 1;
     case __NR_fchown:
     case __NR_setfsuid:
     case __NR_setfsgid:
@@ -996,6 +1050,17 @@ static int should_emulate_seccomp_syscall(unsigned long long nr, const struct us
     case __NR_pkey_mprotect:
     case __NR_pkey_alloc:
     case __NR_pkey_free:
+    case __NR_io_uring_setup:
+    case __NR_io_uring_enter:
+    case __NR_io_uring_register:
+    case __NR_landlock_create_ruleset:
+    case __NR_landlock_add_rule:
+    case __NR_landlock_restrict_self:
+    case __NR_memfd_secret:
+    case __NR_futex_waitv:
+#ifdef __NR_process_madvise
+    case __NR_process_madvise:
+#endif
 #ifdef __NR_unshare
     case __NR_unshare:
 #endif
@@ -1134,7 +1199,7 @@ static void handle_execve_syscall(const KexecSupervisorConfig *cfg, TracedProc *
     }
   } else {
     int follow = (flags & AT_SYMLINK_NOFOLLOW) ? 0 : 1;
-    if (resolve_child_path(cfg, pid, dirfd, raw_path, follow, &res) != 0) {
+    if (resolve_child_path(cfg, proc, pid, dirfd, raw_path, follow, &res) != 0) {
       redirect_to_emulated_getpid(pid, proc, -(res.err_no ? res.err_no : ENOENT));
       return;
     }
@@ -1170,7 +1235,7 @@ static void handle_execve_syscall(const KexecSupervisorConfig *cfg, TracedProc *
     if (parse_shebang_line(final_phys, shebang_interp, sizeof(shebang_interp),
                            shebang_arg, sizeof(shebang_arg))) {
       VfsResolution interp_res;
-      if (resolve_child_path(cfg, pid, AT_FDCWD, shebang_interp, 1, &interp_res) != 0 ||
+      if (resolve_child_path(cfg, proc, pid, AT_FDCWD, shebang_interp, 1, &interp_res) != 0 ||
           !interp_res.exists || !is_elf64_aarch64_file(interp_res.phys_path)) {
         redirect_to_emulated_getpid(pid, proc, -ENOENT);
         return;
@@ -1584,6 +1649,54 @@ static void resolve_virtual_hostname(const KexecSupervisorConfig *cfg, char *out
   }
 }
 
+static int synthesize_proc_override(const KexecSupervisorConfig *cfg, pid_t pid, const char *vpath,
+                                    char *out_phys, size_t out_sz) {
+  if (!cfg->has_vfs || !vpath) return 0;
+  char pid_mounts[64];
+  char pid_mountinfo[64];
+  snprintf(pid_mounts, sizeof(pid_mounts), "/proc/%d/mounts", (int)pid);
+  snprintf(pid_mountinfo, sizeof(pid_mountinfo), "/proc/%d/mountinfo", (int)pid);
+
+  int is_mounts = (strcmp(vpath, "/proc/mounts") == 0 ||
+                   strcmp(vpath, "/proc/self/mounts") == 0 ||
+                   strcmp(vpath, pid_mounts) == 0);
+  int is_mountinfo = (strcmp(vpath, "/proc/self/mountinfo") == 0 ||
+                      strcmp(vpath, pid_mountinfo) == 0);
+  if (!is_mounts && !is_mountinfo) return 0;
+
+  const char *write_root = (cfg->has_cow && cfg->upper_dir[0] != '\0')
+                               ? cfg->upper_dir
+                               : (cfg->lower_dir[0] != '\0' ? cfg->lower_dir : cfg->root_dir);
+  if (!write_root || write_root[0] == '\0') return 0;
+
+  char proc_dir[512];
+  snprintf(proc_dir, sizeof(proc_dir), "%s/proc", write_root);
+  if (mkdir_p_mode(proc_dir, 0755) != 0) return 0;
+
+  snprintf(out_phys, out_sz, "%s/%s", proc_dir, is_mountinfo ? ".kexec_mountinfo" : ".kexec_mounts");
+  int fd = open(out_phys, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0444);
+  if (fd < 0) return 0;
+
+  const char *content = is_mountinfo
+      ? "1 1 0:1 / / rw,relatime - ext4 /dev/root rw\n"
+        "2 1 0:2 / /proc rw,nosuid,nodev,noexec - proc proc rw\n"
+        "3 1 0:3 / /sys rw,nosuid,nodev,noexec - sysfs sysfs rw\n"
+        "4 1 0:4 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n"
+        "5 1 0:5 / /dev/pts rw,nosuid,noexec - devpts devpts rw\n"
+      : "rootfs / rootfs rw 0 0\n"
+        "/dev/root / ext4 rw,relatime 0 0\n"
+        "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n"
+        "sysfs /sys sysfs rw,nosuid,nodev,noexec,relatime 0 0\n"
+        "tmpfs /tmp tmpfs rw,nosuid,nodev 0 0\n"
+        "tmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0\n"
+        "devpts /dev/pts devpts rw,nosuid,noexec,relatime 0 0\n";
+  size_t wlen = strlen(content);
+  ssize_t unused = write(fd, content, wlen);
+  (void)unused;
+  close(fd);
+  return 1;
+}
+
 static int synthesize_proc_fallback(const KexecSupervisorConfig *cfg, pid_t pid, const char *vpath,
                                     char *out_phys, size_t out_sz) {
   if (!cfg->has_vfs || !vpath) return 0;
@@ -1594,6 +1707,7 @@ static int synthesize_proc_fallback(const KexecSupervisorConfig *cfg, pid_t pid,
   else if (strcmp(vpath, "/proc/version") == 0) fname = ".kexec_version";
   else if (strcmp(vpath, "/proc/meminfo") == 0) fname = ".kexec_meminfo";
   else if (strcmp(vpath, "/proc/cpuinfo") == 0) fname = ".kexec_cpuinfo";
+  else if (strcmp(vpath, "/proc/filesystems") == 0) fname = ".kexec_filesystems";
   else return 0;
 
   const char *write_root = (cfg->has_cow && cfg->upper_dir[0] != '\0')
@@ -1664,6 +1778,9 @@ static int synthesize_proc_fallback(const KexecSupervisorConfig *cfg, pid_t pid,
                       "CPU architecture: 8\n\n",
                       i);
     }
+  } else if (strcmp(vpath, "/proc/filesystems") == 0) {
+    len = snprintf(content, sizeof(content),
+                   "nodev\tsysfs\nnodev\tproc\nnodev\ttmpfs\nnodev\tdevpts\n\text4\n");
   } else {
     struct utsname u;
     if (uname(&u) == 0) {
@@ -1767,7 +1884,7 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
         return;
       }
       VfsResolution res;
-      if (resolve_child_path(cfg, pid, AT_FDCWD, raw, 1, &res) != 0 || !res.exists) {
+      if (resolve_child_path(cfg, proc, pid, AT_FDCWD, raw, 1, &res) != 0 || !res.exists) {
         redirect_to_emulated_getpid(pid, proc, -(res.err_no ? res.err_no : ENOENT));
         return;
       }
@@ -1775,7 +1892,16 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
         redirect_to_emulated_getpid(pid, proc, -ENOTDIR);
         return;
       }
-      redirect_to_emulated_getpid(pid, proc, strcmp(res.clean_vpath, "/") == 0 ? 0 : -EPERM);
+      if (res.is_host) {
+        redirect_to_emulated_getpid(pid, proc, -EPERM);
+        return;
+      }
+      if (strcmp(res.clean_vpath, "/") == 0) {
+        proc->virtual_chroot[0] = '\0';
+      } else {
+        snprintf(proc->virtual_chroot, sizeof(proc->virtual_chroot), "%s", res.clean_vpath);
+      }
+      redirect_to_emulated_getpid(pid, proc, 0);
       return;
     }
 
@@ -1795,6 +1921,10 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
       proc->uid_ptrs[2] = regs->regs[2];
       return;
 
+    case __NR_openat2:
+      redirect_to_emulated_getpid(pid, proc, -ENOSYS);
+      return;
+
     case __NR_openat: {
       int dirfd = (int)(long)regs->regs[0];
       int flags = (int)(long)regs->regs[2];
@@ -1802,17 +1932,20 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
       char raw[512];
       if (ptrace_read_string(pid, regs->regs[1], raw, sizeof(raw)) != 0) return;
       VfsResolution res;
-      if (resolve_child_path(cfg, pid, dirfd, raw, (flags & O_NOFOLLOW) ? 0 : 1, &res) != 0) {
+      if (resolve_child_path(cfg, proc, pid, dirfd, raw, (flags & O_NOFOLLOW) ? 0 : 1, &res) != 0) {
         redirect_to_emulated_getpid(pid, proc, -(res.err_no ? res.err_no : ENOENT));
         return;
       }
       if (res.is_host) {
-        char proc_fallback[512];
+        char proc_override[512];
         int acc_host = flags & O_ACCMODE;
-        if (acc_host == O_RDONLY && access(res.phys_path, R_OK) != 0 &&
-            synthesize_proc_fallback(cfg, pid, res.clean_vpath, proc_fallback,
-                                     sizeof(proc_fallback))) {
-          uintptr_t sc = write_scratch_str(pid, regs->sp, 2048, proc_fallback);
+        if (acc_host == O_RDONLY &&
+            (synthesize_proc_override(cfg, pid, res.clean_vpath, proc_override,
+                                      sizeof(proc_override)) ||
+             (access(res.phys_path, R_OK) != 0 &&
+              synthesize_proc_fallback(cfg, pid, res.clean_vpath, proc_override,
+                                       sizeof(proc_override))))) {
+          uintptr_t sc = write_scratch_str(pid, regs->sp, 2048, proc_override);
           if (sc) {
             save_and_rewrite_path_arg(proc, regs, 1, 0, sc);
             regs_dirty = 1;
@@ -1888,7 +2021,7 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
       if (nr == __NR_faccessat2 && (flags & AT_EMPTY_PATH) && raw[0] == '\0') return;
       VfsResolution res;
       int follow = (flags & AT_SYMLINK_NOFOLLOW) ? 0 : 1;
-      if (resolve_child_path(cfg, pid, dirfd, raw, follow, &res) != 0 || !res.exists) {
+      if (resolve_child_path(cfg, proc, pid, dirfd, raw, follow, &res) != 0 || !res.exists) {
         redirect_to_emulated_getpid(pid, proc, -(res.err_no ? res.err_no : ENOENT));
         return;
       }
@@ -1917,7 +2050,7 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
 
       int follow = (flags & AT_SYMLINK_NOFOLLOW) ? 0 : 1;
       VfsResolution res;
-      if (resolve_child_path(cfg, pid, dirfd, raw, follow, &res) != 0 || !res.exists) {
+      if (resolve_child_path(cfg, proc, pid, dirfd, raw, follow, &res) != 0 || !res.exists) {
         proc->stat_buf = 0;
         redirect_to_emulated_getpid(pid, proc, -(res.err_no ? res.err_no : ENOENT));
         return;
@@ -1946,6 +2079,7 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
           target_phys[tlen] = '\0';
           char vpath[512];
           if (phys_to_virtual(cfg, target_phys, vpath, sizeof(vpath))) {
+            apply_chroot_to_vpath(proc, vpath, sizeof(vpath));
             size_t vlen = strlen(vpath);
             size_t wlen = vlen < bufsz ? vlen : bufsz;
             if (wlen > 0 && ptrace_write_bytes(pid, buf_ptr, vpath, wlen) == 0) {
@@ -1961,9 +2095,12 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
       snprintf(self_pid_exe, sizeof(self_pid_exe), "/proc/%d/exe", (int)pid);
       if ((strcmp(raw, "/proc/self/exe") == 0 || strcmp(raw, self_pid_exe) == 0) &&
           proc->virtual_exe[0] != '\0') {
-        size_t vlen = strlen(proc->virtual_exe);
+        char vexe[512];
+        snprintf(vexe, sizeof(vexe), "%s", proc->virtual_exe);
+        apply_chroot_to_vpath(proc, vexe, sizeof(vexe));
+        size_t vlen = strlen(vexe);
         size_t wlen = vlen < bufsz ? vlen : bufsz;
-        if (wlen > 0 && ptrace_write_bytes(pid, buf_ptr, proc->virtual_exe, wlen) == 0) {
+        if (wlen > 0 && ptrace_write_bytes(pid, buf_ptr, vexe, wlen) == 0) {
           redirect_to_emulated_getpid(pid, proc, (long long)wlen);
           return;
         }
@@ -1988,6 +2125,7 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
           target_phys[tlen] = '\0';
           char vpath[512];
           if (phys_to_virtual(cfg, target_phys, vpath, sizeof(vpath))) {
+            apply_chroot_to_vpath(proc, vpath, sizeof(vpath));
             size_t vlen = strlen(vpath);
             size_t wlen = vlen < bufsz ? vlen : bufsz;
             if (wlen > 0 && ptrace_write_bytes(pid, buf_ptr, vpath, wlen) == 0) {
@@ -1999,7 +2137,7 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
       }
 
       VfsResolution res;
-      if (resolve_child_path(cfg, pid, dirfd, raw, 0, &res) != 0 || !res.exists) {
+      if (resolve_child_path(cfg, proc, pid, dirfd, raw, 0, &res) != 0 || !res.exists) {
         redirect_to_emulated_getpid(pid, proc, -(res.err_no ? res.err_no : ENOENT));
         return;
       }
@@ -2018,7 +2156,7 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
       char raw[512];
       if (ptrace_read_string(pid, regs->regs[1], raw, sizeof(raw)) != 0) return;
       VfsResolution res;
-      if (resolve_child_path(cfg, pid, dirfd, raw, 0, &res) != 0) {
+      if (resolve_child_path(cfg, proc, pid, dirfd, raw, 0, &res) != 0) {
         redirect_to_emulated_getpid(pid, proc, -(res.err_no ? res.err_no : ENOENT));
         return;
       }
@@ -2053,10 +2191,11 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
 
     case __NR_mknodat: {
       int dirfd = (int)(long)regs->regs[0];
+      mode_t mode = (mode_t)regs->regs[2];
       char raw[512];
       if (ptrace_read_string(pid, regs->regs[1], raw, sizeof(raw)) != 0) return;
       VfsResolution res;
-      if (resolve_child_path(cfg, pid, dirfd, raw, 0, &res) != 0) {
+      if (resolve_child_path(cfg, proc, pid, dirfd, raw, 0, &res) != 0) {
         redirect_to_emulated_getpid(pid, proc, -(res.err_no ? res.err_no : ENOENT));
         return;
       }
@@ -2067,6 +2206,17 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
       }
       ensure_upper_parent_dirs(cfg, res.clean_vpath);
       clear_whiteout_for_vpath(cfg, res.clean_vpath);
+      if (cfg->fake_root && (S_ISCHR(mode) || S_ISBLK(mode))) {
+        mode_t fmode = (mode & 0666) ? (mode & 0666) : 0644;
+        int fd = open(res.upper_phys_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, fmode);
+        if (fd >= 0) {
+          close(fd);
+          redirect_to_emulated_getpid(pid, proc, 0);
+        } else {
+          redirect_to_emulated_getpid(pid, proc, -errno);
+        }
+        return;
+      }
       uintptr_t sc = write_scratch_str(pid, regs->sp, 2048, res.upper_phys_path);
       if (sc) {
         save_and_rewrite_path_arg(proc, regs, 1, 0, sc);
@@ -2081,7 +2231,7 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
       char raw[512];
       if (ptrace_read_string(pid, regs->regs[1], raw, sizeof(raw)) != 0) return;
       VfsResolution res;
-      if (resolve_child_path(cfg, pid, dirfd, raw, 0, &res) != 0 || !res.exists) {
+      if (resolve_child_path(cfg, proc, pid, dirfd, raw, 0, &res) != 0 || !res.exists) {
         redirect_to_emulated_getpid(pid, proc, -(res.err_no ? res.err_no : ENOENT));
         return;
       }
@@ -2225,11 +2375,11 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
         return;
       }
       VfsResolution old_res, new_res;
-      if (resolve_child_path(cfg, pid, old_dfd, old_raw, 0, &old_res) != 0 || !old_res.exists) {
+      if (resolve_child_path(cfg, proc, pid, old_dfd, old_raw, 0, &old_res) != 0 || !old_res.exists) {
         redirect_to_emulated_getpid(pid, proc, -(old_res.err_no ? old_res.err_no : ENOENT));
         return;
       }
-      if (resolve_child_path(cfg, pid, new_dfd, new_raw, 0, &new_res) != 0) {
+      if (resolve_child_path(cfg, proc, pid, new_dfd, new_raw, 0, &new_res) != 0) {
         redirect_to_emulated_getpid(pid, proc, -(new_res.err_no ? new_res.err_no : ENOENT));
         return;
       }
@@ -2308,7 +2458,7 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
       char link_raw[512];
       if (ptrace_read_string(pid, regs->regs[2], link_raw, sizeof(link_raw)) != 0) return;
       VfsResolution res;
-      if (resolve_child_path(cfg, pid, new_dfd, link_raw, 0, &res) != 0) {
+      if (resolve_child_path(cfg, proc, pid, new_dfd, link_raw, 0, &res) != 0) {
         redirect_to_emulated_getpid(pid, proc, -(res.err_no ? res.err_no : ENOENT));
         return;
       }
@@ -2337,13 +2487,13 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
         return;
       }
       VfsResolution old_res, new_res;
-      if (resolve_child_path(cfg, pid, old_dfd, old_raw, (flags & AT_SYMLINK_FOLLOW) ? 1 : 0,
-                             &old_res) != 0 ||
+      if (resolve_child_path(cfg, proc, pid, old_dfd, old_raw,
+                             (flags & AT_SYMLINK_FOLLOW) ? 1 : 0, &old_res) != 0 ||
           !old_res.exists) {
         redirect_to_emulated_getpid(pid, proc, -(old_res.err_no ? old_res.err_no : ENOENT));
         return;
       }
-      if (resolve_child_path(cfg, pid, new_dfd, new_raw, 0, &new_res) != 0) {
+      if (resolve_child_path(cfg, proc, pid, new_dfd, new_raw, 0, &new_res) != 0) {
         redirect_to_emulated_getpid(pid, proc, -(new_res.err_no ? new_res.err_no : ENOENT));
         return;
       }
@@ -2372,7 +2522,7 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
       char raw[512];
       if (ptrace_read_string(pid, regs->regs[0], raw, sizeof(raw)) != 0) return;
       VfsResolution res;
-      if (resolve_child_path(cfg, pid, AT_FDCWD, raw, 1, &res) != 0 || !res.exists) {
+      if (resolve_child_path(cfg, proc, pid, AT_FDCWD, raw, 1, &res) != 0 || !res.exists) {
         redirect_to_emulated_getpid(pid, proc, -(res.err_no ? res.err_no : ENOENT));
         return;
       }
@@ -2390,7 +2540,7 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
       char raw[512];
       if (ptrace_read_string(pid, regs->regs[0], raw, sizeof(raw)) != 0) return;
       VfsResolution res;
-      if (resolve_child_path(cfg, pid, AT_FDCWD, raw, 1, &res) != 0 || !res.exists) {
+      if (resolve_child_path(cfg, proc, pid, AT_FDCWD, raw, 1, &res) != 0 || !res.exists) {
         redirect_to_emulated_getpid(pid, proc, -(res.err_no ? res.err_no : ENOENT));
         return;
       }
@@ -2417,7 +2567,7 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
       if ((flags & AT_EMPTY_PATH) && raw[0] == '\0') return;
       VfsResolution res;
       int follow = (flags & AT_SYMLINK_NOFOLLOW) ? 0 : 1;
-      if (resolve_child_path(cfg, pid, dirfd, raw, follow, &res) != 0 || !res.exists) {
+      if (resolve_child_path(cfg, proc, pid, dirfd, raw, follow, &res) != 0 || !res.exists) {
         redirect_to_emulated_getpid(pid, proc, -(res.err_no ? res.err_no : ENOENT));
         return;
       }
@@ -2430,6 +2580,37 @@ static void handle_guest_syscall_entry(const KexecSupervisorConfig *cfg, TracedP
         }
       }
       break;
+    }
+
+    case __NR_fchown: {
+      if (cfg->fake_root) {
+        redirect_to_emulated_getpid(pid, proc, 0);
+        return;
+      }
+      break;
+    }
+
+    case __NR_fchownat: {
+      if (!cfg->fake_root) break;
+      int dirfd = (int)(long)regs->regs[0];
+      int flags = (int)(long)regs->regs[4];
+      char raw[512];
+      if (ptrace_read_string(pid, regs->regs[1], raw, sizeof(raw)) != 0) {
+        redirect_to_emulated_getpid(pid, proc, -EFAULT);
+        return;
+      }
+      if ((flags & AT_EMPTY_PATH) && raw[0] == '\0') {
+        redirect_to_emulated_getpid(pid, proc, 0);
+        return;
+      }
+      VfsResolution res;
+      int follow = (flags & AT_SYMLINK_NOFOLLOW) ? 0 : 1;
+      if (resolve_child_path(cfg, proc, pid, dirfd, raw, follow, &res) != 0 || !res.exists) {
+        redirect_to_emulated_getpid(pid, proc, -(res.err_no ? res.err_no : ENOENT));
+        return;
+      }
+      redirect_to_emulated_getpid(pid, proc, 0);
+      return;
     }
 
     default:
@@ -2471,6 +2652,7 @@ static void handle_guest_syscall_exit(const KexecSupervisorConfig *cfg, TracedPr
       if (ptrace_read_string(pid, (uintptr_t)proc->getcwd_buf, phys, sizeof(phys)) == 0) {
         char vpath[512];
         if (phys_to_virtual(cfg, phys, vpath, sizeof(vpath))) {
+          apply_chroot_to_vpath(proc, vpath, sizeof(vpath));
           size_t vlen = strlen(vpath) + 1;
           if (vlen <= (size_t)proc->getcwd_size) {
             if (ptrace_write_bytes(pid, (uintptr_t)proc->getcwd_buf, vpath, vlen) == 0) {
@@ -2688,6 +2870,8 @@ int kexec_run_ptrace_supervisor(pid_t main_child, const KexecSupervisorConfig *i
               child_proc->in_guest = proc->in_guest;
               snprintf(child_proc->virtual_exe, sizeof(child_proc->virtual_exe), "%s",
                        proc->virtual_exe);
+              snprintf(child_proc->virtual_chroot, sizeof(child_proc->virtual_chroot), "%s",
+                       proc->virtual_chroot);
               if (event == PTRACE_EVENT_CLONE) {
                 pid_t ctgid = 0, cppid = 0;
                 read_proc_ids((pid_t)child_id, &ctgid, &cppid);
@@ -2720,6 +2904,8 @@ int kexec_run_ptrace_supervisor(pid_t main_child, const KexecSupervisorConfig *i
           if (parent && parent != proc) {
             proc->in_guest = parent->in_guest;
             snprintf(proc->virtual_exe, sizeof(proc->virtual_exe), "%s", parent->virtual_exe);
+            snprintf(proc->virtual_chroot, sizeof(proc->virtual_chroot), "%s",
+                     parent->virtual_chroot);
           }
         }
         sig_to_deliver = 0;

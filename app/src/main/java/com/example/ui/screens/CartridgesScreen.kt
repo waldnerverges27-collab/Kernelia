@@ -90,6 +90,7 @@ fun CartridgesScreen(
   onDeleteClone: (CartridgeInfo) -> Unit,
   modifier: Modifier = Modifier,
   cartridgeStatusMessage: String? = null,
+  onInstallCustomRootfsClone: (String, String) -> Unit = { _, url -> onInstallAlpine(url) },
   onExportCartridge: (CartridgeInfo, Uri) -> Unit = { _, _ -> },
   onImportCartridgeArchive: (String, Uri) -> Unit = { _, _ -> },
 ) {
@@ -97,6 +98,8 @@ fun CartridgesScreen(
   var cloneName by remember { mutableStateOf("pruebas") }
   var cloneSource by remember { mutableStateOf<CartridgeInfo?>(null) }
   var showCustomUrlDialog by remember { mutableStateOf(false) }
+  var customInstallAsDistroClone by remember { mutableStateOf(false) }
+  var customCloneName by remember { mutableStateOf("mi-distro") }
   var pendingExportTarget by remember { mutableStateOf<CartridgeInfo?>(null) }
   var pendingImportUri by remember { mutableStateOf<Uri?>(null) }
   var importCloneName by remember { mutableStateOf("respaldo") }
@@ -161,13 +164,17 @@ fun CartridgesScreen(
             modifier = Modifier.weight(1f),
           )
           OutlinedButton(
-            onClick = { importLauncher.launch(arrayOf("application/gzip", "application/x-gzip", "*/*")) },
+            onClick = {
+              importLauncher.launch(
+                arrayOf("application/gzip", "application/x-gzip", "application/x-xz", "application/x-tar", "*/*")
+              )
+            },
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
             modifier = Modifier.heightIn(min = 48.dp).testTag("import_cartridge_button"),
           ) {
             Icon(Icons.Filled.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
             Spacer(Modifier.width(4.dp))
-            Text("Importar .tar.gz", style = MaterialTheme.typography.labelSmall)
+            Text("Importar rootfs", style = MaterialTheme.typography.labelSmall)
           }
         }
       }
@@ -281,17 +288,63 @@ fun CartridgesScreen(
   if (showCustomUrlDialog) {
     AlertDialog(
       onDismissRequest = { showCustomUrlDialog = false },
-      title = { Text("Instalar rootfs .tar.gz desde URL") },
+      title = { Text("Instalar rootfs (.tar.gz / .tar.xz)") },
       text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
           Text(
-            "Introduce un enlace directo a un minirootfs ARM64 (.tar.gz) compatible con Kernelia (por defecto Alpine 3.21 aarch64).",
+            "Introduce un enlace directo a un minirootfs ARM64 (.tar.gz, .tar.xz o .tar) para la base o una distro aislada.",
             style = MaterialTheme.typography.bodySmall,
           )
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+          ) {
+            FilterChip(
+              selected = customInstallAsDistroClone,
+              onClick = { customInstallAsDistroClone = true },
+              label = { Text("Nuevo distro-cow", style = MaterialTheme.typography.labelSmall) },
+              modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("custom_url_mode_distro"),
+            )
+            FilterChip(
+              selected = !customInstallAsDistroClone,
+              onClick = { customInstallAsDistroClone = false },
+              label = { Text("Base 0.1.0", style = MaterialTheme.typography.labelSmall) },
+              modifier = Modifier.weight(1f).heightIn(min = 48.dp).testTag("custom_url_mode_base"),
+            )
+          }
+          if (customInstallAsDistroClone) {
+            OutlinedTextField(
+              value = customCloneName,
+              onValueChange = { customCloneName = it },
+              label = { Text("Nombre del cartucho aislado") },
+              singleLine = true,
+              modifier = Modifier.fillMaxWidth().testTag("custom_distro_name_input"),
+            )
+          }
           OutlinedTextField(
             value = customUrl,
-            onValueChange = { customUrl = it },
-            label = { Text("URL del archivo .tar.gz") },
+            onValueChange = { nextUrl ->
+              customUrl = nextUrl
+              val lower = nextUrl.lowercase()
+              if (lower.endsWith(".tar.xz") ||
+                lower.contains("debian") ||
+                lower.contains("ubuntu") ||
+                lower.contains("arch") ||
+                lower.contains("fedora")
+              ) {
+                customInstallAsDistroClone = true
+                if (customCloneName == "mi-distro") {
+                  customCloneName = when {
+                    lower.contains("debian") -> "debian"
+                    lower.contains("ubuntu") -> "ubuntu"
+                    lower.contains("arch") -> "archarm"
+                    lower.contains("fedora") -> "fedora"
+                    else -> customCloneName
+                  }
+                }
+              }
+            },
+            label = { Text("URL del archivo (.tar.gz / .tar.xz)") },
             singleLine = false,
             modifier = Modifier.fillMaxWidth().testTag("custom_rootfs_url_input"),
           )
@@ -300,7 +353,11 @@ fun CartridgesScreen(
       confirmButton = {
         Button(
           onClick = {
-            onInstallAlpine(customUrl)
+            if (customInstallAsDistroClone) {
+              onInstallCustomRootfsClone(customCloneName.ifBlank { "mi-distro" }, customUrl)
+            } else {
+              onInstallAlpine(customUrl)
+            }
             showCustomUrlDialog = false
           },
           modifier = Modifier.testTag("confirm_custom_rootfs_button"),
@@ -319,11 +376,11 @@ fun CartridgesScreen(
   if (pendingImportUri != null) {
     AlertDialog(
       onDismissRequest = { pendingImportUri = null },
-      title = { Text("Importar respaldo .tar.gz como clon") },
+      title = { Text("Importar rootfs o respaldo (.tar.gz / .tar.xz)") },
       text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
           Text(
-            "Se creará un clon COW aislado sin modificar base-0.1.0 con el contenido del archivo .tar.gz.",
+            "Si es una distro completa (Debian, Ubuntu, Arch, Alpine) se aislará como cartucho distro-cow independiente; si es un respaldo de clon se cargará en upper.",
             style = MaterialTheme.typography.bodySmall,
           )
           OutlinedTextField(
@@ -612,7 +669,9 @@ private fun CartridgeCard(
               fontWeight = FontWeight.SemiBold,
             )
             Text(
-              text = "${cartridge.id} · ${cartridge.mode}",
+              text = cartridge.distroSummary.takeIf { it.isNotBlank() }?.let {
+                "$it · ${cartridge.id}"
+              } ?: "${cartridge.id} · ${cartridge.mode}",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -632,21 +691,26 @@ private fun CartridgeCard(
               tint = MaterialTheme.colorScheme.secondary,
             )
           }
+          val isDistroCow = cartridge.mode == "distro-cow"
           Surface(
-            color = if (cartridge.isBase) {
-              MaterialTheme.colorScheme.secondaryContainer
-            } else {
-              MaterialTheme.colorScheme.primaryContainer
+            color = when {
+              cartridge.isBase -> MaterialTheme.colorScheme.secondaryContainer
+              isDistroCow -> MaterialTheme.colorScheme.tertiaryContainer
+              else -> MaterialTheme.colorScheme.primaryContainer
             },
             shape = RoundedCornerShape(8.dp),
           ) {
             Text(
-              text = if (cartridge.isBase) "BASE" else "CLON COW",
+              text = when {
+                cartridge.isBase -> "BASE"
+                isDistroCow -> "DISTRO AISLADA"
+                else -> "CLON COW"
+              },
               style = MaterialTheme.typography.labelSmall,
-              color = if (cartridge.isBase) {
-                MaterialTheme.colorScheme.onSecondaryContainer
-              } else {
-                MaterialTheme.colorScheme.onPrimaryContainer
+              color = when {
+                cartridge.isBase -> MaterialTheme.colorScheme.onSecondaryContainer
+                isDistroCow -> MaterialTheme.colorScheme.onTertiaryContainer
+                else -> MaterialTheme.colorScheme.onPrimaryContainer
               },
               modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
             )
@@ -661,7 +725,11 @@ private fun CartridgeCard(
           verticalAlignment = Alignment.CenterVertically,
         ) {
           Text(
-            text = "Capa upper: ${cartridge.upperChangesCount} cambios · ${cartridge.whiteoutsCount} .wh.*",
+            text = if (cartridge.mode == "distro-cow") {
+              "Base independiente (${cartridge.baseId}) · upper: ${cartridge.upperChangesCount} cambios · ${cartridge.whiteoutsCount} .wh.*"
+            } else {
+              "Capa upper: ${cartridge.upperChangesCount} cambios · ${cartridge.whiteoutsCount} .wh.*"
+            },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.weight(1f),

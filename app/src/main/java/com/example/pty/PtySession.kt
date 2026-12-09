@@ -162,32 +162,29 @@ class AndroidShellLauncher(
 
       if (isCartridgeElf && kexecExePath != null && File(kexecExePath).exists()) {
         launchExe = kexecExePath
-        val prefixArgs = if (!virtualExePath.isNullOrBlank()) {
-          arrayOf(kexecExePath, "--kexec-bin", resolvedPref.absolutePath, "--kexec-vpath", virtualExePath, "--")
-        } else {
-          arrayOf(kexecExePath, resolvedPref.absolutePath)
-        }
-        val guestArgs = when {
-          extraArgs.isNotEmpty() -> {
-            if (!virtualExePath.isNullOrBlank()) arrayOf(virtualExePath) + extraArgs.toTypedArray()
-            else extraArgs.toTypedArray()
-          }
-          !asInteractiveShell -> {
-            if (!virtualExePath.isNullOrBlank()) arrayOf(virtualExePath)
-            else emptyArray()
-          }
-          resolvedPref.name.contains("busybox", ignoreCase = true) ->
-            arrayOf("sh", "-il")
-          else -> {
-            if (!virtualExePath.isNullOrBlank()) arrayOf(virtualExePath, "-il")
-            else arrayOf("-il")
-          }
-        }
-        argv = prefixArgs + guestArgs
+        argv = buildKexecArgv(
+          kexecExePath = kexecExePath,
+          resolvedExecutable = resolvedPref,
+          extraArgs = extraArgs,
+          asInteractiveShell = asInteractiveShell,
+          virtualExePath = virtualExePath,
+        )
         mode = ShellEngineMode.KPTY_KEXEC_USERLAND
       } else {
         launchExe = preferredExecutable
-        argv = if (isBusyboxNativeLib) arrayOf("/bin/sh", "-il") else arrayOf(preferredExecutable, "-i")
+        val isBusyboxTarget = isBusyboxNativeLib || prefFile.name.contains("busybox", ignoreCase = true)
+        val isDirectBusyboxFlag = isBusyboxTarget && extraArgs.firstOrNull()?.startsWith("--") == true
+        argv = when {
+          extraArgs.isNotEmpty() -> {
+            val argv0 = when {
+              isBusyboxTarget && !isDirectBusyboxFlag -> "/bin/sh"
+              else -> preferredExecutable
+            }
+            arrayOf(argv0) + extraArgs.toTypedArray()
+          }
+          isBusyboxTarget -> arrayOf("/bin/sh", "-il")
+          else -> arrayOf(preferredExecutable, "-i")
+        }
         mode = if (isBusyboxNativeLib) ShellEngineMode.KPTY_BUSYBOX else ShellEngineMode.KPTY_SYSTEM_SH
       }
 
@@ -219,10 +216,15 @@ class AndroidShellLauncher(
     // Try native PTY with /system/bin/sh if preferred executable was missing or failed
     val systemSh = "/system/bin/sh"
     if (KptyNative.isLoaded && preferredExecutable != systemSh && File(systemSh).exists()) {
+      val sysArgv = if (extraArgs.isNotEmpty()) {
+        arrayOf(systemSh) + extraArgs.toTypedArray()
+      } else {
+        arrayOf(systemSh, "-i")
+      }
       val json = KptyNative.nativeLaunchPty(
         exePath = systemSh,
         cwd = workDir.absolutePath,
-        argv = arrayOf(systemSh, "-i"),
+        argv = sysArgv,
         envp = envArray,
         cols = cols,
         rows = rows,
@@ -245,7 +247,8 @@ class AndroidShellLauncher(
 
     // Final fallback: ProcessBuilder /system/bin/sh (works on Android & JVM hosts)
     return try {
-      val pb = ProcessBuilder(systemSh)
+      val pbCmd = if (extraArgs.isNotEmpty()) listOf(systemSh) + extraArgs else listOf(systemSh)
+      val pb = ProcessBuilder(pbCmd)
       pb.directory(workDir)
       pb.redirectErrorStream(true)
       pb.environment().putAll(env)
@@ -263,6 +266,46 @@ class AndroidShellLauncher(
         reason = primaryReport?.summaryError() ?: (e.message ?: "No se pudo abrir shell"),
         report = primaryReport,
       )
+    }
+  }
+
+  companion object {
+    internal fun buildKexecArgv(
+      kexecExePath: String,
+      resolvedExecutable: File,
+      extraArgs: List<String>,
+      asInteractiveShell: Boolean,
+      virtualExePath: String?,
+    ): Array<String> {
+      val isBusyboxBinary = resolvedExecutable.name.contains("busybox", ignoreCase = true) ||
+        (virtualExePath?.substringAfterLast('/')?.contains("busybox", ignoreCase = true) == true)
+      val isDirectBusyboxFlag = isBusyboxBinary && extraArgs.firstOrNull()?.startsWith("--") == true
+      val effectiveVpath = when {
+        !virtualExePath.isNullOrBlank() -> virtualExePath
+        isBusyboxBinary && !isDirectBusyboxFlag -> "/bin/sh"
+        else -> null
+      }
+      val prefixArgs = if (!effectiveVpath.isNullOrBlank()) {
+        arrayOf(kexecExePath, "--kexec-bin", resolvedExecutable.absolutePath, "--kexec-vpath", effectiveVpath, "--")
+      } else {
+        arrayOf(kexecExePath, "--kexec-bin", resolvedExecutable.absolutePath, "--")
+      }
+      val guestArgs = when {
+        extraArgs.isNotEmpty() -> {
+          val guestArgv0 = when {
+            isBusyboxBinary && !isDirectBusyboxFlag -> "/bin/sh"
+            !effectiveVpath.isNullOrBlank() -> effectiveVpath
+            else -> resolvedExecutable.absolutePath
+          }
+          arrayOf(guestArgv0) + extraArgs.toTypedArray()
+        }
+        !asInteractiveShell -> {
+          arrayOf(effectiveVpath ?: resolvedExecutable.absolutePath)
+        }
+        isBusyboxBinary -> arrayOf("sh", "-il")
+        else -> arrayOf(effectiveVpath ?: resolvedExecutable.absolutePath, "-il")
+      }
+      return prefixArgs + guestArgs
     }
   }
 }

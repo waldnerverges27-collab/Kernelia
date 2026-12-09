@@ -171,6 +171,7 @@ fun KerneliaApp(
             alpineInstallProgress = uiState.alpineInstallProgress,
             alpineInstallError = uiState.alpineInstallError,
             onInstallAlpine = { url -> viewModel.installAlpineRootfs(url) },
+            onInstallCustomRootfsClone = { name, url -> viewModel.installRootfsUrlAsDistroClone(name, url) },
             onSelectCartridge = { viewModel.selectCartridge(it.id) },
             onOpenTerminal = { cartridge ->
               viewModel.openCartridgeTerminal(cartridge)
@@ -204,6 +205,13 @@ fun KerneliaApp(
             onNewTab = { viewModel.createTerminalTab() },
             onSelectTab = { viewModel.selectTerminalTab(it) },
             onCloseTab = { viewModel.closeTerminalTab(it) },
+            onSelectTheme = { viewModel.setTerminalTheme(it) },
+            onRunPackageOperation = { title, command, eco ->
+              viewModel.runPackageOperation(uiState.activeCartridge, title, command, eco)
+            },
+            onTogglePackageRawLog = { viewModel.togglePackageRawLog() },
+            onCancelPackageTask = { viewModel.cancelPackageTask() },
+            onDismissPackageTask = { viewModel.dismissPackageTask() },
             onResize = { cols, rows -> viewModel.resizeTerminal(cols, rows) },
             onClear = { viewModel.clearTerminal() },
             onOpenPackages = { viewModel.openPackages() },
@@ -251,19 +259,34 @@ fun KerneliaApp(
             val target = uiState.packages.cartridge
             viewModel.closePackages()
             currentTab = KerneliaTab.TERMINAL
-            viewModel.runCommandInTerminal(target, pkgEcosystem.updateCommand())
+            viewModel.runPackageOperation(
+              cartridge = target,
+              title = "Actualizando índices (${pkgEcosystem.cliName})",
+              command = pkgEcosystem.updateCommand(),
+              ecosystem = pkgEcosystem,
+            )
           },
           onRunApkUpgrade = {
             val target = uiState.packages.cartridge
             viewModel.closePackages()
             currentTab = KerneliaTab.TERMINAL
-            viewModel.runCommandInTerminal(target, pkgEcosystem.upgradeCommand())
+            viewModel.runPackageOperation(
+              cartridge = target,
+              title = "Actualizando sistema (${pkgEcosystem.cliName})",
+              command = pkgEcosystem.upgradeCommand(),
+              ecosystem = pkgEcosystem,
+            )
           },
           onRunApkFix = {
             val target = uiState.packages.cartridge
             viewModel.closePackages()
             currentTab = KerneliaTab.TERMINAL
-            viewModel.runCommandInTerminal(target, pkgEcosystem.fixCommand())
+            viewModel.runPackageOperation(
+              cartridge = target,
+              title = "Reparando dependencias (${pkgEcosystem.cliName})",
+              command = pkgEcosystem.fixCommand(),
+              ecosystem = pkgEcosystem,
+            )
           },
           onCleanCache = { viewModel.cleanPackageCache() },
           onToggleCommunityRepo = { enable -> viewModel.toggleCommunityRepo(enable) },
@@ -276,7 +299,12 @@ fun KerneliaApp(
               val target = uiState.packages.cartridge
               viewModel.closePackages()
               currentTab = KerneliaTab.TERMINAL
-              viewModel.runCommandInTerminal(target, pkgEcosystem.installCommand(safe))
+              viewModel.runPackageOperation(
+                cartridge = target,
+                title = "Instalando $safe",
+                command = pkgEcosystem.installCommand(safe),
+                ecosystem = pkgEcosystem,
+              )
             }
           },
           onRemovePackage = { rawPkg ->
@@ -285,7 +313,12 @@ fun KerneliaApp(
               val target = uiState.packages.cartridge
               viewModel.closePackages()
               currentTab = KerneliaTab.TERMINAL
-              viewModel.runCommandInTerminal(target, pkgEcosystem.removeCommand(safe))
+              viewModel.runPackageOperation(
+                cartridge = target,
+                title = "Eliminando $safe",
+                command = pkgEcosystem.removeCommand(safe),
+                ecosystem = pkgEcosystem,
+              )
             }
           },
         )

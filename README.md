@@ -17,8 +17,8 @@ Pruebas empíricas realizadas en hardware real (**RedMagic 8S Pro / `nubia NX729
 | Cargador *userland* ELF64 (`libkexec.so`) ejecutando binarios ELF64 almacenados en `filesDir` | ✅ **Verificado** | `KERNELIA_USERLAND_ELF_OK` (salta el bloqueo `ERRNO 13` de `app_data_file`) |
 | Cargador ELF64 con soporte `PT_INTERP` (`ld-musl-aarch64.so.1`) y escudo `ptrace` anti-`seccomp` | ✅ **Verificado** | Confirmado en `NX729J`: `Prueba Alpine BusyBox (PT_INTERP ld-musl): OK -> KERNELIA_ALPINE_PT_INTERP_OK` |
 | Motor VFS COW + encadenamiento `execve` / *shebangs* `#!` + `fakeroot` (`kexec_vfs.c`) | ✅ **Verificado** | Verificado en `NX729J`: lectura COW (`/etc/alpine-release` -> `3.21.10`), subprocesos (`/bin/echo`) y carga multi-librería dinámica (`apk-tools 2.14.13, compiled for aarch64.`) |
-| Instalador Alpine Linux ARM64 (`minirootfs`) + extractor USTAR/PAX `.tar.gz` en Kotlin puro | ✅ **Verificado** | Descarga y extracción confirmadas en `NX729J` (`busybox` 919 304 B y `ld-musl-aarch64.so.1` 723 480 B `ELF64`) |
-| Sistema de cartuchos COW (`base-0.1.0`, clones aislados, copy-up, `.wh.*`) y editor | ✅ **Verificado** | Tests unitarios + Robolectric Compose UI |
+| Instalador Alpine Linux ARM64 (`minirootfs`) + extractor USTAR/PAX `.tar.gz` / **`.tar.xz`** / `.tar` | ✅ **Verificado** | Descarga Alpine confirmada en `NX729J` (`busybox` 919 304 B) + soporte `.tar.xz` (`org.tukaani:xz`) para Debian/Ubuntu/Arch/Fedora |
+| Sistema de cartuchos COW (`base-0.1.0`, clones, `usr-merge`, `.wh.*`, *chroot* virtual, `/proc/mounts`) | ✅ **Verificado** | Supervisor `kexec_vfs.c` + motor Kotlin COW + tests unitarios + Robolectric Compose UI |
 | Visor de archivos con botón **Ejecutar con `kexec`** en binarios ELF64 | ✅ **Implementado** | Disponible en la pestaña **Archivos** |
 
 ---
@@ -38,8 +38,9 @@ Pruebas empíricas realizadas en hardware real (**RedMagic 8S Pro / `nubia NX729
 │       ├── KerneliaViewModel.kt     # Estado MVVM, sesiones PTY, instalación Alpine y ejecución ELF
 │       ├── cartridge/
 │       │   ├── CartridgeModels.kt
-│       │   ├── CartridgeRepository.kt     # Motor COW cero capas (lower/upper/.wh.*)
-│       │   └── AlpineRootfsInstaller.kt   # Descarga Alpine aarch64 (SHA-256) + parser TAR/PAX .tar.gz
+│       │   ├── CartridgeRepository.kt     # Motor COW (lower/upper/.wh.*), usr-merge, bash/dash y APT/NSS
+│       │   ├── CartridgeArchive.kt        # Exportador .tar.gz e importador .tar.gz/.tar.xz/.tar
+│       │   └── AlpineRootfsInstaller.kt   # Descarga Alpine aarch64 (SHA-256) + parser TAR/PAX .tar.gz/.tar.xz
 │       ├── pty/
 │       │   ├── KptyNative.kt        # Bindings JNI
 │       │   ├── PtyModels.kt         # Reportes paso a paso y métricas de diagnóstico
@@ -47,14 +48,19 @@ Pruebas empíricas realizadas en hardware real (**RedMagic 8S Pro / `nubia NX729
 │       │   ├── Arm64ElfBuilder.kt   # Generador ELF64 aarch64 mínimo para pruebas
 │       │   └── DeviceDiagnostics.kt # Suite de pruebas de syscalls, memoria y Alpine PT_INTERP
 │       ├── terminal/
-│       │   └── Vt100Emulator.kt     # Emulador ANSI/VT100 + UTF-8 incremental + scrollback
+│       │   └── Vt100Emulator.kt     # Emulador ANSI/VT100 + alt-screen + 256 colores + UTF-8
 │       └── ui/screens/
-│           ├── CartridgesScreen.kt  # Tarjeta Alpine ARM64, gestión de cartuchos y clones COW
-│           ├── TerminalScreen.kt    # Terminal interactiva con barra de teclas CTRL/ALT/flechas
+│           ├── CartridgesScreen.kt  # Tarjeta Alpine ARM64, gestión de cartuchos, clones COW e import rootfs
+│           ├── PackagesDialog.kt    # Centro de paquetes multi-ecosistema (apk / apt / pacman)
+│           ├── TerminalScreen.kt    # Terminal directa en pantalla con copiar/pegar y barra CTRL/ALT/flechas
 │           ├── FilesScreen.kt       # Explorador COW, editor copy-up y ejecución ELF64 con kexec
 │           └── DiagnosticsScreen.kt # Inspección hardware/SELinux/syscalls y botón "Copiar reporte"
 ├── docs/
-│   └── ARQUITECTURA_Y_PROGRESO.md   # Documentación técnica detallada para continuar en nuevas sesiones
+│   ├── ARQUITECTURA_Y_PROGRESO.md   # Documentación técnica detallada para continuar en nuevas sesiones
+│   └── FASE7_GLIBC_PARCHEADA.md     # Arquitectura multi-distro Debian/Ubuntu/Arch/Fedora sobre glibc
+├── scripts/
+│   ├── build-glibc-arm64.sh         # Compilación cruzada GNU AArch64 para libkpatch_glibc.so
+│   └── parches/glibc/               # Interceptor COW en proceso para glibc (kernelia_glibc_cow.c)
 ├── DIAGNOSTICO_Y_SOLUCION.md        # Registro de los 4 reportes reales y causa raíz del errno 13
 └── README.md                        # Este archivo
 ```
@@ -100,7 +106,7 @@ El APK generado queda en `app/build/outputs/apk/debug/app-debug.apk`.
 4. **Fase 4 — Soporte `PT_INTERP` (`ld-musl-aarch64.so.1`) e instalador Alpine ARM64** ✅ Verificada en hardware (`KERNELIA_ALPINE_PT_INTERP_OK`).
 5. **Fase 5 — Virtualización VFS COW en tiempo real + encadenamiento de subprocesos `execve` (`kexec_vfs.c`)** ✅ Verificada en hardware (`3.21.10 | apk-tools 2.14.13 | KERNELIA_ALPINE_PT_INTERP_OK`).
 6. **Fase 6 — Repositorios de paquetes (`apk` / `pacman` / `apt`) sobre capas COW** ✅ Completada: centro de paquetes por pestañas (**Instalados**, **Catálogo**, **Repositorios**), lector `APKINDEX.*.tar.gz`, seguimiento `/etc/apk/world`, perfiles rápidos, selector de *mirrors* y canales, detección multi-ecosistema y suite automatizada.
-7. **Fase 7 — Capa `glibc` parcheada (`libc.so.6` / `ld-linux-aarch64`) y compatibilidad multi-distro sin `chroot`** 🟡 En desarrollo: infraestructura multiarch y fallbacks `clone3`/`fchmodat2`/`pkey_*` en `libkexec.so` + detección de sabor `libc` (`musl`/`glibc`) + parches y script cruzado GNU en [`docs/FASE7_GLIBC_PARCHEADA.md`](docs/FASE7_GLIBC_PARCHEADA.md). Pendiente validación empírica en dispositivo con rootfs Debian/Ubuntu/Arch ARM64.
+7. **Fase 7 — Capa `glibc` parcheada (`libc.so.6` / `ld-linux-aarch64`) y compatibilidad multi-distro sin `chroot`** 🟡 En desarrollo: `virtual_chroot`, `/proc/mounts` + `mountinfo` sintéticos, `mknodat` virtual y blindaje `openat2`/`fchown*` en `kexec_vfs.c`; interceptor COW completo en `kernelia_glibc_cow.c`; aislamiento automático **`distro-cow`** para rootfs **`.tar.xz`**, resolución **`usr-merge`**, shells `bash`/`dash`/`sh`, perfiles/caché multi-distro (`apk`/`apt`/`pacman`), locales `C.UTF-8` y *sandbox* APT / `nsswitch.conf` en [`docs/FASE7_GLIBC_PARCHEADA.md`](docs/FASE7_GLIBC_PARCHEADA.md). Pendiente validación empírica en dispositivo con rootfs Debian/Ubuntu/Arch ARM64.
 8. **Fase 8 — Soporte gráfico opcional (Wayland / Xwayland / Termux-X11)** 🔜 Futuro.
 
 Para más detalles técnicos de cada capa y la hoja de ruta extendida, consulta [`docs/ARQUITECTURA_Y_PROGRESO.md`](docs/ARQUITECTURA_Y_PROGRESO.md) y [`docs/FASE7_GLIBC_PARCHEADA.md`](docs/FASE7_GLIBC_PARCHEADA.md).

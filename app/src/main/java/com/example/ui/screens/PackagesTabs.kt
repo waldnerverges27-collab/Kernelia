@@ -156,6 +156,7 @@ internal fun InstalledPackagesTab(
         val expanded = expandedName == pkg.name
         InstalledPackageRow(
           pkg = pkg,
+          ecosystem = state.ecosystem,
           expanded = expanded,
           onToggleExpand = { expandedName = if (expanded) null else pkg.name },
           onReinstall = { onInstallPackage(pkg.name) },
@@ -169,6 +170,7 @@ internal fun InstalledPackagesTab(
 @Composable
 private fun InstalledPackageRow(
   pkg: InstalledApkPackage,
+  ecosystem: PackageEcosystem,
   expanded: Boolean,
   onToggleExpand: () -> Unit,
   onReinstall: () -> Unit,
@@ -229,7 +231,11 @@ private fun InstalledPackageRow(
         if (pkg.addedInClone) {
           PackageBadge("CLON", MaterialTheme.colorScheme.primaryContainer, MaterialTheme.colorScheme.onPrimaryContainer)
         } else if (pkg.isExplicit) {
-          PackageBadge("WORLD", MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer)
+          val explicitLabel = when (ecosystem) {
+            PackageEcosystem.APT, PackageEcosystem.PACMAN -> "EXPLÍCITO"
+            else -> "WORLD"
+          }
+          PackageBadge(explicitLabel, MaterialTheme.colorScheme.tertiaryContainer, MaterialTheme.colorScheme.onTertiaryContainer)
         }
         Icon(
           imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
@@ -342,9 +348,16 @@ internal fun CatalogPackagesTab(
     }
   }
 
-  val filteredCurated = remember(catalogFilter) {
+  val curatedList = remember(state.ecosystem) {
+    AlpinePackageParser.curatedPackagesFor(state.ecosystem)
+  }
+  val bundlesList = remember(state.ecosystem) {
+    AlpinePackageParser.quickBundlesFor(state.ecosystem)
+  }
+
+  val filteredCurated = remember(catalogFilter, curatedList) {
     val q = catalogFilter.trim()
-    AlpinePackageParser.curatedPackages.filter { pkg ->
+    curatedList.filter { pkg ->
       q.isEmpty() ||
         pkg.name.contains(q, ignoreCase = true) ||
         pkg.summary.contains(q, ignoreCase = true) ||
@@ -388,17 +401,16 @@ internal fun CatalogPackagesTab(
       }
     }
 
-    if (state.ecosystem == PackageEcosystem.APK || state.ecosystem == PackageEcosystem.NONE) {
-      Text(
-        text = "Perfiles rápidos",
-        style = MaterialTheme.typography.titleSmall,
-        fontWeight = FontWeight.SemiBold,
-      )
-      Row(
-        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-      ) {
-        AlpinePackageParser.quickBundles.forEach { bundle ->
+    Text(
+      text = "Perfiles rápidos (${state.ecosystem.cliName})",
+      style = MaterialTheme.typography.titleSmall,
+      fontWeight = FontWeight.SemiBold,
+    )
+    Row(
+      modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+      horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+      bundlesList.forEach { bundle ->
           val pending = bundle.packages.filterNot { it in installedNames }
           val allInstalled = pending.isEmpty()
           Card(
@@ -443,7 +455,6 @@ internal fun CatalogPackagesTab(
           }
         }
       }
-    }
 
     OutlinedTextField(
       value = catalogFilter,
@@ -671,12 +682,33 @@ internal fun ReposPackagesTab(
           )
         }
       }
+    } else if (state.ecosystem == PackageEcosystem.PACMAN) {
+      Text(
+        text = "Mirrors Arch Linux ARM",
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.SemiBold,
+      )
+      Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        AlpinePackageParser.pacmanMirrorPresets.forEach { preset ->
+          FilterChip(
+            selected = state.currentMirrorHost == preset.label,
+            onClick = { onSelectMirror(preset.baseUrl) },
+            label = { Text(preset.label) },
+            modifier = Modifier.heightIn(min = 48.dp).testTag("pacman_mirror_${preset.id}"),
+          )
+        }
+      }
     }
 
-    val repoFileTitle = when (state.ecosystem) {
-      PackageEcosystem.APK, PackageEcosystem.NONE -> "/etc/apk/repositories"
-      PackageEcosystem.APT -> "/etc/apt/sources.list"
-      PackageEcosystem.PACMAN -> "/etc/pacman.d/mirrorlist"
+    val repoFileTitle = state.activeRepoFilePath.ifBlank {
+      when (state.ecosystem) {
+        PackageEcosystem.APK, PackageEcosystem.NONE -> "/etc/apk/repositories"
+        PackageEcosystem.APT -> "/etc/apt/sources.list"
+        PackageEcosystem.PACMAN -> "/etc/pacman.d/mirrorlist"
+      }
     }
     OutlinedTextField(
       value = reposDraft,

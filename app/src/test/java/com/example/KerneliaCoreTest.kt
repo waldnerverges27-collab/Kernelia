@@ -1,9 +1,11 @@
 package com.example
 
+import com.example.cartridge.AlpinePackageParser
 import com.example.cartridge.AlpineRootfsInstaller
 import com.example.cartridge.CartridgeArchive
 import com.example.cartridge.CartridgeRepository
 import com.example.cartridge.CowLayerOrigin
+import com.example.cartridge.PackageEcosystem
 import com.example.cartridge.VirtualReadResult
 import com.example.pty.Arm64ElfBuilder
 import com.example.pty.LaunchReport
@@ -14,6 +16,10 @@ import androidx.compose.ui.input.key.KeyEvent as ComposeKeyEvent
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
+import com.example.terminal.PackageProgressParser
+import com.example.terminal.PackageTaskStatus
+import com.example.terminal.PackageTaskUiState
+import com.example.terminal.TerminalColorTheme
 import com.example.terminal.Vt100Emulator
 import com.example.ui.screens.TERMINAL_INPUT_SENTINEL
 import com.example.ui.screens.computeTerminalBufferEdit
@@ -34,6 +40,8 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 import java.util.zip.GZIPOutputStream
+import org.tukaani.xz.LZMA2Options
+import org.tukaani.xz.XZOutputStream
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
@@ -880,6 +888,509 @@ class KerneliaCoreTest {
     }
   }
 
+  @Test
+  fun alpineInstaller_and_cartridgeArchive_supportTarXzArchives() {
+    val tempRoot = Files.createTempDirectory("kernelia_tarxz_test").toFile()
+    try {
+      val repo = CartridgeRepository(baseDir = tempRoot)
+      repo.ensureBaseAssembled()
+
+      val tarXzBytes = buildMinimalTestTarXz()
+      val imported = CartridgeArchive.importCloneFromArchive(
+        repository = repo,
+        rawName = "debian-xz",
+        inputStream = ByteArrayInputStream(tarXzBytes),
+      )
+
+      val importedUpper = File(imported.cartridge.upperPath!!)
+      val hello = File(importedUpper, "usr/bin/hello")
+      assertTrue(hello.exists())
+      assertEquals("xz-ok\n", hello.readText())
+      assertTrue(hello.canExecute())
+
+      val binLink = File(importedUpper, "bin")
+      assertEquals("usr/bin", Files.readSymbolicLink(binLink.toPath()).toString())
+    } finally {
+      tempRoot.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun cartridgeRepository_resolvesUsrMergeSymlinksAndDistroDefaults() {
+    val tempRoot = Files.createTempDirectory("kernelia_usrmerge_test").toFile()
+    val fakeNativeDir = Files.createTempDirectory("kernelia_nat_usrmerge").toFile()
+    try {
+      // Simulate packaged libbusybox.so so we confirm GLIBC/APT prefers distro's own bash/dash
+      File(fakeNativeDir, "libbusybox.so").writeBytes(Arm64ElfBuilder.buildHelloWorldElf())
+
+      val repo = CartridgeRepository(baseDir = tempRoot, nativeLibDir = fakeNativeDir.absolutePath)
+      repo.ensureBaseAssembled()
+
+      val debClone = repo.cloneBase("ubuntu-noble")
+      val upperRoot = File(debClone.upperPath!!)
+
+      // Usr-merge symlink: /bin -> usr/bin while bash ELF lives in upper/usr/bin/bash
+      Files.createSymbolicLink(File(upperRoot, "bin").toPath(), java.nio.file.Paths.get("usr/bin"))
+      repo.writeBytes(debClone, "/usr/bin/bash", Arm64ElfBuilder.buildHelloWorldElf())
+      repo.writeBytes(debClone, "/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1", Arm64ElfBuilder.buildHelloWorldElf())
+      repo.writeFile(debClone, "/etc/apt/sources.list", "deb http://ports.ubuntu.com/ubuntu-ports noble main\n")
+      repo.writeFile(
+        debClone,
+        "/etc/nsswitch.conf",
+        "passwd: files systemd\nhosts: files resolve [!UNAVAIL=return] myhostname\n",
+      )
+
+      val resolvedBash = repo.resolvePhysicalFile(debClone, "/bin/bash")
+      assertNotNull(resolvedBash)
+      assertEquals(File(upperRoot, "usr/bin/bash").canonicalPath, resolvedBash!!.canonicalPath)
+      assertTrue(repo.hasBashInstalled(debClone))
+
+      val selectedShell = repo.preferredShellExecutable(debClone, preferBash = false)
+      assertEquals(File(upperRoot, "usr/bin/bash").canonicalPath, selectedShell)
+      assertEquals("/bin/bash", repo.preferredVirtualShellPath(debClone, preferBash = false))
+
+      repo.ensureDistroCompatibilityFiles(debClone)
+      val aptConf = repo.readMergedFile(debClone, "/etc/apt/apt.conf.d/99kernelia-rootless.conf") as VirtualReadResult.Text
+      assertTrue(aptConf.content.contains("APT::Sandbox::User \"root\";"))
+
+      val nssRes = repo.readMergedFile(debClone, "/etc/nsswitch.conf") as VirtualReadResult.Text
+      assertTrue(nssRes.content.contains("hosts:          files dns"))
+
+      val env = repo.buildEnvironment(debClone)
+      assertEquals("C.UTF-8", env["LANG"])
+      assertEquals("C.UTF-8", env["LC_ALL"])
+      assertEquals("/tmp", env["TMPDIR"])
+      assertTrue(File(upperRoot, "tmp").isDirectory)
+    } finally {
+      tempRoot.deleteRecursively()
+      fakeNativeDir.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun cartridgeArchive_isolatesImportedDistroRootfsAndRelocatesOnParentDelete() {
+    val tempRoot = Files.createTempDirectory("kernelia_distro_cow_test").toFile()
+    try {
+      val repo = CartridgeRepository(baseDir = tempRoot)
+      val base = repo.ensureBaseAssembled()
+      // Seed Alpine markers in base-0.1.0 to ensure they NEVER leak into an imported Debian rootfs
+      repo.writeFile(base, "/etc/alpine-release", "3.21.3\n")
+      repo.saveApkRepositories(base, "https://dl-cdn.alpinelinux.org/alpine/v3.21/main\n")
+
+      val imported = CartridgeArchive.importCloneFromArchive(
+        repository = repo,
+        rawName = "debian-bookworm",
+        inputStream = ByteArrayInputStream(buildMinimalDebianRootfsTarXz()),
+      ).cartridge
+
+      assertEquals("distro-cow", imported.mode)
+      assertTrue(imported.lowerPath != base.lowerPath)
+      assertTrue(File(imported.lowerPath, "etc/debian_version").isFile)
+      assertTrue(imported.upperChangesCount <= 2)
+      assertTrue(repo.readMergedFile(imported, "/etc/alpine-release") is VirtualReadResult.BinaryOrError)
+      assertTrue(repo.readMergedFile(imported, "/etc/apk/repositories") is VirtualReadResult.BinaryOrError)
+      assertEquals(com.example.cartridge.PackageEcosystem.APT, repo.detectPackageEcosystem(imported))
+      assertEquals(com.example.cartridge.LibcFlavor.GLIBC, repo.detectLibcFlavor(imported))
+
+      // Branching from distro-cow must share the same Debian rootfs lowerPath
+      val childClone = repo.cloneFromCartridge(imported, "debian-dev")
+      assertEquals("distro-cow", childClone.mode)
+      assertEquals(imported.lowerPath, childClone.lowerPath)
+      assertTrue(repo.readMergedFile(childClone, "/etc/alpine-release") is VirtualReadResult.BinaryOrError)
+
+      // Root opaque marker must also hide lower entries cleanly
+      val testRootOpq = repo.cloneBase("root-opq")
+      File(testRootOpq.upperPath!!, CartridgeRepository.OPAQUE_MARKER).createNewFile()
+      assertTrue(repo.readMergedFile(testRootOpq, "/etc/hostname") is VirtualReadResult.BinaryOrError)
+
+      // Deleting parent distro cartridge must safely relocate rootfs to dependent sibling
+      repo.deleteClone(imported)
+      val relocatedChild = repo.listCartridges().first { it.id == childClone.id }
+      assertTrue(File(relocatedChild.lowerPath, "etc/debian_version").isFile)
+      assertEquals(com.example.cartridge.PackageEcosystem.APT, repo.detectPackageEcosystem(relocatedChild))
+    } finally {
+      tempRoot.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun packageCenter_supportsEcosystemBundlesCuratedAndCacheCleanup() {
+    val tempRoot = Files.createTempDirectory("kernelia_eco_cache_test").toFile()
+    try {
+      val aptBundles = com.example.cartridge.AlpinePackageParser.quickBundlesFor(com.example.cartridge.PackageEcosystem.APT)
+      val archBundles = com.example.cartridge.AlpinePackageParser.quickBundlesFor(com.example.cartridge.PackageEcosystem.PACMAN)
+      assertTrue(aptBundles.flatMap { it.packages }.containsAll(listOf("build-essential", "python3-pip")))
+      assertTrue(archBundles.flatMap { it.packages }.containsAll(listOf("base-devel", "python-pip")))
+      assertFalse(com.example.cartridge.AlpinePackageParser.curatedPackagesFor(com.example.cartridge.PackageEcosystem.PACMAN).isEmpty())
+
+      val repo = CartridgeRepository(baseDir = tempRoot)
+      repo.ensureBaseAssembled()
+
+      val debClone = repo.cloneBase("deb-cache")
+      repo.writeFile(debClone, "/etc/debian_version", "12.9\n")
+      repo.writeBytes(debClone, "/var/cache/apt/archives/nano_7.2_arm64.deb", byteArrayOf(1, 2, 3))
+      assertEquals(1, repo.clearPackageCache(debClone))
+      assertTrue(repo.listMergedDir(debClone, "/var/cache/apt/archives").isEmpty())
+
+      val archClone = repo.cloneBase("arch-cache")
+      repo.writeFile(archClone, "/etc/pacman.conf", "[options]\n")
+      repo.writeBytes(archClone, "/var/cache/pacman/pkg/nano-8.0-1-aarch64.pkg.tar.zst", byteArrayOf(4, 5, 6))
+      assertEquals(1, repo.clearPackageCache(archClone))
+      assertTrue(repo.listMergedDir(archClone, "/var/cache/pacman/pkg").isEmpty())
+    } finally {
+      tempRoot.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun extractTarArchive_handlesReadOnlyDirsPreOrderedUsrMergeAndDeferredHardlinks() {
+    val tempRoot = Files.createTempDirectory("kernelia_tar_resilience_test").toFile()
+    try {
+      val tarOut = ByteArrayOutputStream()
+      fun writeFileEntry(path: String, bytes: ByteArray, mode: Int = 420) {
+        tarOut.write(createTarHeader(name = path, mode = mode, size = bytes.size.toLong(), typeFlag = '0'))
+        tarOut.write(bytes)
+        val pad = (512 - (bytes.size % 512)) % 512
+        if (pad > 0) tarOut.write(ByteArray(pad))
+      }
+
+      // 1. Pre-ordered usr-merge symlink emitted before usr/bin exists, then file written via bin/tool
+      tarOut.write(createTarHeader(name = "bin", mode = 511, size = 0, typeFlag = '2', linkName = "usr/bin"))
+      writeFileEntry("bin/tool", "tool-via-symlink\n".toByteArray(), mode = 493)
+
+      // 2. Read-only directory (0555 = 365 decimal) followed by child file
+      tarOut.write(createTarHeader(name = "var/empty/", mode = 365, size = 0, typeFlag = '5'))
+      writeFileEntry("var/empty/test.txt", "readonly-parent-ok\n".toByteArray(), mode = 292)
+
+      // 3. Hardlink emitted before its regular target file
+      tarOut.write(createTarHeader(name = "usr/bin/hardlinked_tool", mode = 493, size = 0, typeFlag = '1', linkName = "usr/bin/real_tool"))
+      writeFileEntry("usr/bin/real_tool", "hardlink-payload\n".toByteArray(), mode = 493)
+
+      tarOut.write(ByteArray(1024))
+
+      val gzOut = ByteArrayOutputStream()
+      GZIPOutputStream(gzOut).use { it.write(tarOut.toByteArray()) }
+
+      val stats = AlpineRootfsInstaller.extractTarArchive(
+        inputStream = ByteArrayInputStream(gzOut.toByteArray()),
+        destRoot = tempRoot,
+      )
+
+      assertEquals(3, stats.filesExtracted)
+      assertEquals(1, stats.symlinksCreated)
+      assertEquals(1, stats.hardlinksCreated)
+      assertEquals("tool-via-symlink\n", File(tempRoot, "usr/bin/tool").readText())
+      assertEquals("readonly-parent-ok\n", File(tempRoot, "var/empty/test.txt").readText())
+      assertEquals("hardlink-payload\n", File(tempRoot, "usr/bin/hardlinked_tool").readText())
+    } finally {
+      tempRoot.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun deb822AptSourcesAndCachedCatalog_areResolvedCorrectly() {
+    val tempRoot = Files.createTempDirectory("kernelia_deb822_test").toFile()
+    try {
+      val repo = CartridgeRepository(tempRoot)
+      val clone = repo.cloneBase("ubuntu-deb822")
+      repo.writeFile(
+        clone,
+        "/etc/os-release",
+        "NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nPRETTY_NAME=\"Ubuntu 24.04.2 LTS\"\n",
+      )
+      repo.writeFile(
+        clone,
+        "/etc/apt/sources.list",
+        "# Ubuntu sources have moved to /etc/apt/sources.list.d/ubuntu.sources\n",
+      )
+      val deb822 = """
+        Types: deb
+        URIs: http://ports.ubuntu.com/ubuntu-ports/
+        Suites: noble noble-updates
+        Components: main universe
+      """.trimIndent() + "\n"
+      repo.writeFile(clone, "/etc/apt/sources.list.d/ubuntu.sources", deb822)
+      repo.writeFile(clone, "/var/lib/dpkg/status", "Package: bash\nStatus: install ok installed\nVersion: 5.2\n")
+      repo.writeFile(
+        clone,
+        "/var/lib/apt/lists/ports.ubuntu.com_ubuntu-ports_dists_noble_main_binary-arm64_Packages",
+        """
+        Package: curl
+        Version: 8.5.0-2ubuntu10
+        Installed-Size: 420
+        Section: web
+        Description: command line tool for transferring data with URL syntax
+
+        Package: git
+        Version: 1:2.43.0-1ubuntu7
+        Installed-Size: 18500
+        Section: vcs
+        Description: fast, scalable, distributed revision control system
+        """.trimIndent() + "\n",
+      )
+
+      val refreshed = repo.listCartridges().first { it.id == clone.id }
+      assertEquals("Ubuntu 24.04.2 LTS", refreshed.distroSummary)
+      assertEquals(PackageEcosystem.APT, repo.detectPackageEcosystem(refreshed))
+      assertEquals(
+        "/etc/apt/sources.list.d/ubuntu.sources",
+        repo.resolveActiveRepoConfigPath(refreshed, PackageEcosystem.APT),
+      )
+      assertTrue(repo.readRepoConfigText(refreshed, PackageEcosystem.APT).contains("ports.ubuntu.com"))
+
+      repo.saveRepoConfigText(
+        refreshed,
+        PackageEcosystem.APT,
+        deb822.replace("ports.ubuntu.com", "mirror.fsmg.org.nz"),
+      )
+      assertTrue(
+        repo.readMergedFile(refreshed, "/etc/apt/sources.list.d/ubuntu.sources")
+          .let { it as VirtualReadResult.Text }
+          .content
+          .contains("mirror.fsmg.org.nz"),
+      )
+
+      val catalog = repo.listCachedCatalogPackages(refreshed)
+      assertEquals(2, catalog.size)
+      assertEquals("curl", catalog[0].name)
+      assertEquals("git", catalog[1].name)
+      assertEquals(420L * 1024L, catalog[0].installedSizeBytes)
+    } finally {
+      tempRoot.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun pacmanCompatAndMirrors_injectDisableSandboxAndUpdateMirrorlist() {
+    val tempRoot = Files.createTempDirectory("kernelia_pacman_compat_test").toFile()
+    try {
+      val repo = CartridgeRepository(tempRoot)
+      val clone = repo.cloneBase("arch-arm")
+      repo.writeFile(
+        clone,
+        "/etc/os-release",
+        "NAME=\"Arch Linux ARM\"\nPRETTY_NAME=\"Arch Linux ARM\"\nID=archarm\n",
+      )
+      repo.writeFile(
+        clone,
+        "/etc/pacman.conf",
+        """
+        [options]
+        HoldPkg = pacman glibc
+        Architecture = aarch64
+        DownloadUser = alpm
+        #DisableSandbox
+        [core]
+        Include = /etc/pacman.d/mirrorlist
+        """.trimIndent() + "\n",
+      )
+      repo.writeFile(
+        clone,
+        "/etc/pacman.d/mirrorlist",
+        "# Server = http://mirror.archlinuxarm.org/\$arch/\$repo\n",
+      )
+
+      val refreshed = repo.listCartridges().first { it.id == clone.id }
+      assertEquals("Arch Linux ARM", refreshed.distroSummary)
+      assertEquals(PackageEcosystem.PACMAN, repo.detectPackageEcosystem(refreshed))
+      assertEquals(
+        "/etc/pacman.d/mirrorlist",
+        repo.resolveActiveRepoConfigPath(refreshed, PackageEcosystem.PACMAN),
+      )
+
+      repo.ensureDistroCompatibilityFiles(refreshed)
+      val patchedConf = (repo.readMergedFile(refreshed, "/etc/pacman.conf") as VirtualReadResult.Text).content
+      assertTrue(patchedConf.lines().any { it.trim() == "DisableSandbox" })
+      assertTrue(patchedConf.lines().any { it.trim() == "#DownloadUser = alpm" })
+      assertTrue(File(refreshed.upperPath!!, "dev/shm").isDirectory)
+      assertTrue(File(refreshed.upperPath!!, "var/lib/pacman/sync").isDirectory)
+
+      val updatedMirrorlist = AlpinePackageParser.setPacmanMirror(
+        repo.readRepoConfigText(refreshed, PackageEcosystem.PACMAN),
+        "http://eu.mirror.archlinuxarm.org",
+      )
+      repo.saveRepoConfigText(refreshed, PackageEcosystem.PACMAN, updatedMirrorlist)
+      assertTrue(
+        repo.readRepoConfigText(refreshed, PackageEcosystem.PACMAN)
+          .startsWith("Server = http://eu.mirror.archlinuxarm.org/\$arch/\$repo"),
+      )
+    } finally {
+      tempRoot.deleteRecursively()
+    }
+  }
+
+  @Test
+  fun packageProgressParser_tracksApkAptPacmanAndThemes() {
+    var apkState = PackageTaskUiState(
+      taskId = "t-apk",
+      title = "Instalando nano",
+      ecosystem = PackageEcosystem.APK,
+      command = "apk add nano",
+    )
+    apkState = PackageProgressParser.consumeChunk(
+      apkState,
+      "\u001b[32mfetch https://dl-cdn.alpinelinux.org/alpine/v3.21/main/aarch64/APKINDEX.tar.gz\u001b[0m\r\n" +
+        "(1/2) Installing ncurses-libs (6.5-r0)\r\n" +
+        "(2/2) Installing nano (8.3-r0)\r\n" +
+        "OK: 14 MiB in 18 packages\r\n" +
+        "__KERNELIA_PKG_DONE:0__\r\n",
+    )
+    assertEquals(PackageTaskStatus.SUCCEEDED, apkState.status)
+    assertEquals(1f, apkState.progress!!, 0.01f)
+    assertEquals(2, apkState.currentStep)
+    assertEquals(2, apkState.totalSteps)
+    assertEquals(0, apkState.exitCode)
+    assertTrue(apkState.milestones.any { it.label.contains("nano (8.3-r0)") })
+    assertTrue(apkState.technicalLogLines.any { it.contains("OK: 14 MiB") })
+    assertFalse(apkState.technicalLogLines.any { it.contains("__KERNELIA_PKG_DONE") })
+
+    var aptState = PackageTaskUiState(
+      taskId = "t-apt",
+      title = "Instalando curl",
+      ecosystem = PackageEcosystem.APT,
+      command = "apt-get install -y curl",
+    )
+    aptState = PackageProgressParser.consumeChunk(
+      aptState,
+      "Get:1 http://deb.debian.org/debian bookworm/main arm64 curl 7.88.1\r\n" +
+        "Unpacking curl (7.88.1)\r\n" +
+        "Setting up curl (7.88.1)\r\n" +
+        "Progress: [ 68%]\r",
+    )
+    assertEquals(PackageTaskStatus.RUNNING, aptState.status)
+    assertEquals(0.68f, aptState.progress!!, 0.01f)
+    assertEquals("curl (7.88.1)", aptState.currentPackage)
+
+    val failedPacman = PackageProgressParser.consumeChunk(
+      PackageTaskUiState(
+        taskId = "t-pac",
+        title = "Instalando git",
+        ecosystem = PackageEcosystem.PACMAN,
+        command = "pacman -S git",
+      ),
+      ":: Synchronizing package databases...\r\nerror: target not found: nope\r\n__KERNELIA_PKG_DONE:1__\r\n",
+    )
+    assertEquals(PackageTaskStatus.FAILED, failedPacman.status)
+    assertEquals(1, failedPacman.exitCode)
+    assertTrue(failedPacman.errorSummary!!.contains("target not found"))
+
+    val emulator = Vt100Emulator(initialCols = 20, initialRows = 3)
+    emulator.feedText("\u001b[32mOK\u001b[0m")
+    val draculaRendered = renderVisibleText(emulator.snapshot(), theme = TerminalColorTheme.DRACULA)
+    assertTrue(draculaRendered.spanStyles.any { it.item.color == TerminalColorTheme.DRACULA.ansiPalette[2] })
+  }
+
+  @Test
+  fun vt100ClearSequences_clearEntireScrollbackAndScreen() {
+    val emu = Vt100Emulator(initialCols = 30, initialRows = 4)
+    repeat(10) { idx -> emu.feedText("linea_$idx\r\n") }
+    assertTrue(emu.snapshot().scrollbackCount > 0)
+
+    // BusyBox clear sequence: ESC[H ESC[J
+    emu.feedText("\u001b[H\u001b[J")
+    val afterBusyboxClear = emu.snapshot()
+    assertEquals(0, afterBusyboxClear.scrollbackCount)
+    assertTrue(afterBusyboxClear.scrollbackLines.isEmpty())
+    assertEquals("", afterBusyboxClear.toPlainText())
+
+    // Fill scrollback again and test ncurses/bash clear sequence: ESC[H ESC[2J ESC[3J
+    repeat(10) { idx -> emu.feedText("otra_$idx\r\n") }
+    assertTrue(emu.snapshot().scrollbackCount > 0)
+    emu.feedText("\u001b[H\u001b[2J\u001b[3J")
+    val afterAnsiClear = emu.snapshot()
+    assertEquals(0, afterAnsiClear.scrollbackCount)
+    assertTrue(afterAnsiClear.scrollbackLines.isEmpty())
+    assertEquals("", afterAnsiClear.toPlainText())
+  }
+
+  @Test
+  fun androidShellLauncher_buildKexecArgv_invokesShAppletForBusyboxDashC() {
+    val kexec = "/data/app/lib/arm64/libkexec.so"
+    val busyboxFile = File("/tmp/rootfs/bin/busybox")
+
+    // Case 1: virtualExePath = /bin/busybox with -c command -> must pass /bin/sh as guest argv[0]
+    val cmdWithVpath = com.example.pty.AndroidShellLauncher.buildKexecArgv(
+      kexecExePath = kexec,
+      resolvedExecutable = busyboxFile,
+      extraArgs = listOf("-c", "apk update"),
+      asInteractiveShell = false,
+      virtualExePath = "/bin/busybox",
+    ).toList()
+    val dashDash1 = cmdWithVpath.indexOf("--")
+    assertTrue(dashDash1 >= 0)
+    assertEquals(listOf("/bin/sh", "-c", "apk update"), cmdWithVpath.drop(dashDash1 + 1))
+
+    // Case 2: virtualExePath = null with -c command -> must still pass -- and /bin/sh before -c
+    val cmdNoVpath = com.example.pty.AndroidShellLauncher.buildKexecArgv(
+      kexecExePath = kexec,
+      resolvedExecutable = busyboxFile,
+      extraArgs = listOf("-c", "apk add nano"),
+      asInteractiveShell = false,
+      virtualExePath = null,
+    ).toList()
+    val dashDash2 = cmdNoVpath.indexOf("--")
+    assertTrue(dashDash2 >= 0)
+    assertEquals(listOf("/bin/sh", "-c", "apk add nano"), cmdNoVpath.drop(dashDash2 + 1))
+
+    // Case 3: direct BusyBox inspection (--help) keeps /bin/busybox as argv[0]
+    val cmdHelp = com.example.pty.AndroidShellLauncher.buildKexecArgv(
+      kexecExePath = kexec,
+      resolvedExecutable = busyboxFile,
+      extraArgs = listOf("--help"),
+      asInteractiveShell = false,
+      virtualExePath = "/bin/busybox",
+    ).toList()
+    val dashDash3 = cmdHelp.indexOf("--")
+    assertEquals(listOf("/bin/busybox", "--help"), cmdHelp.drop(dashDash3 + 1))
+
+    // Case 4: bash uses /bin/bash as argv[0]
+    val bashArgs = com.example.pty.AndroidShellLauncher.buildKexecArgv(
+      kexecExePath = kexec,
+      resolvedExecutable = File("/tmp/rootfs/bin/bash"),
+      extraArgs = listOf("-c", "apt-get update"),
+      asInteractiveShell = false,
+      virtualExePath = "/bin/bash",
+    ).toList()
+    val dashDash4 = bashArgs.indexOf("--")
+    assertEquals(listOf("/bin/bash", "-c", "apt-get update"), bashArgs.drop(dashDash4 + 1))
+  }
+
+  private fun buildMinimalDebianRootfsTarXz(): ByteArray {
+    val tarOut = ByteArrayOutputStream()
+    fun addDir(name: String) {
+      tarOut.write(createTarHeader(name = name, mode = 493, size = 0, typeFlag = '5'))
+    }
+    fun addFile(name: String, bytes: ByteArray, mode: Int = 420) {
+      tarOut.write(createTarHeader(name = name, mode = mode, size = bytes.size.toLong(), typeFlag = '0'))
+      tarOut.write(bytes)
+      val pad = (512 - (bytes.size % 512)) % 512
+      if (pad > 0) tarOut.write(ByteArray(pad))
+    }
+
+    addDir("etc/")
+    addDir("etc/apt/")
+    addDir("var/")
+    addDir("var/lib/")
+    addDir("var/lib/dpkg/")
+    addDir("lib/")
+    addDir("lib/aarch64-linux-gnu/")
+    addDir("usr/")
+    addDir("usr/bin/")
+
+    addFile("etc/os-release", "ID=debian\nPRETTY_NAME=\"Debian GNU/Linux 12\"\n".toByteArray())
+    addFile("etc/debian_version", "12.9\n".toByteArray())
+    addFile("etc/apt/sources.list", "deb http://deb.debian.org/debian bookworm main\n".toByteArray())
+    addFile("var/lib/dpkg/status", "Package: bash\nStatus: install ok installed\nVersion: 5.2\n".toByteArray())
+    addFile("lib/aarch64-linux-gnu/ld-linux-aarch64.so.1", Arm64ElfBuilder.buildHelloWorldElf(), mode = 493)
+    addFile("usr/bin/bash", Arm64ElfBuilder.buildHelloWorldElf(), mode = 493)
+    tarOut.write(createTarHeader(name = "bin", mode = 511, size = 0, typeFlag = '2', linkName = "usr/bin"))
+    tarOut.write(ByteArray(1024))
+
+    val xzOut = ByteArrayOutputStream()
+    XZOutputStream(xzOut, LZMA2Options(LZMA2Options.PRESET_MIN)).use { it.write(tarOut.toByteArray()) }
+    return xzOut.toByteArray()
+  }
+
   private fun buildMinimalTestTarGzWithResolv(): ByteArray {
     val tarOut = ByteArrayOutputStream()
     val content = "# empty\n".toByteArray()
@@ -938,6 +1449,31 @@ class KerneliaCoreTest {
     val gzOut = ByteArrayOutputStream()
     GZIPOutputStream(gzOut).use { it.write(tarOut.toByteArray()) }
     return gzOut.toByteArray()
+  }
+
+  private fun buildMinimalTestTarXz(): ByteArray {
+    val tarOut = ByteArrayOutputStream()
+    tarOut.write(createTarHeader(name = "usr/", mode = 493, size = 0, typeFlag = '5'))
+    tarOut.write(createTarHeader(name = "usr/bin/", mode = 493, size = 0, typeFlag = '5'))
+    val content = "xz-ok\n".toByteArray()
+    tarOut.write(createTarHeader(name = "usr/bin/hello", mode = 493, size = content.size.toLong(), typeFlag = '0'))
+    tarOut.write(content)
+    val pad = (512 - (content.size % 512)) % 512
+    if (pad > 0) tarOut.write(ByteArray(pad))
+    tarOut.write(
+      createTarHeader(
+        name = "bin",
+        mode = 511,
+        size = 0,
+        typeFlag = '2',
+        linkName = "usr/bin",
+      )
+    )
+    tarOut.write(ByteArray(1024))
+
+    val xzOut = ByteArrayOutputStream()
+    XZOutputStream(xzOut, LZMA2Options(LZMA2Options.PRESET_MIN)).use { it.write(tarOut.toByteArray()) }
+    return xzOut.toByteArray()
   }
 
   private fun createTarHeader(

@@ -14,6 +14,7 @@ import java.nio.file.Files
 import java.nio.file.Paths
 import java.security.MessageDigest
 import java.util.zip.GZIPInputStream
+import org.tukaani.xz.XZInputStream
 
 data class AlpineReleaseInfo(
   val version: String,
@@ -125,7 +126,7 @@ object AlpineRootfsInstaller {
       )
 
       val stats = archiveFile.inputStream().buffered().use { raw ->
-        extractTarGz(
+        extractTarArchive(
           inputStream = raw,
           destRoot = baseRootfsDir,
           preserveExisting = setOf(
@@ -328,13 +329,108 @@ object AlpineRootfsInstaller {
   }
 
   /**
-   * Pure-Kotlin POSIX USTAR / PAX `.tar.gz` extractor with path-traversal protection.
+   * Pure-Kotlin POSIX USTAR / PAX `.tar.gz`, `.tar.xz`, or raw `.tar` extractor
+   * with magic-byte stream auto-detection and path-traversal protection.
+   */
+  fun extractTarArchive(
+    inputStream: InputStream,
+    destRoot: File,
+    preserveExisting: Set<String> = emptySet(),
+    onEntry: ((Int, String) -> Unit)? = null,
+  ): TarExtractionStats {
+    val buffered = BufferedInputStream(inputStream, 32 * 1024)
+    buffered.mark(16)
+    val magic = ByteArray(6)
+    val readMagic = readFullyOrEof(buffered, magic)
+    buffered.reset()
+
+    val tarStream: InputStream = when {
+      readMagic >= 2 && magic[0] == 0x1F.toByte() && magic[1] == 0x8B.toByte() ->
+        GZIPInputStream(buffered, 16 * 1024)
+      readMagic >= 6 &&
+        magic[0] == 0xFD.toByte() &&
+        magic[1] == 0x37.toByte() &&
+        magic[2] == 0x7A.toByte() &&
+        magic[3] == 0x58.toByte() &&
+        magic[4] == 0x5A.toByte() &&
+        magic[5] == 0x00.toByte() ->
+        XZInputStream(buffered)
+      else -> buffered
+    }
+
+    return extractTarStream(
+      tarStream = tarStream,
+      destRoot = destRoot,
+      preserveExisting = preserveExisting,
+      onEntry = onEntry,
+    )
+  }
+
+  /**
+   * Backwards-compatible entry point for `.tar.gz` archives (also accepts `.tar.xz` / `.tar`).
    */
   fun extractTarGz(
     inputStream: InputStream,
     destRoot: File,
     preserveExisting: Set<String> = emptySet(),
     onEntry: ((Int, String) -> Unit)? = null,
+  ): TarExtractionStats = extractTarArchive(
+    inputStream = inputStream,
+    destRoot = destRoot,
+    preserveExisting = preserveExisting,
+    onEntry = onEntry,
+  )
+
+  /**
+   * Downloads a compressed/uncompressed rootfs tarball from [urlStr] and imports it via
+   * [CartridgeArchive.importCloneFromArchive], isolating complete distros into `distro-cow`.
+   */
+  fun importRootfsFromUrlToClone(
+    repository: CartridgeRepository,
+    rawName: String,
+    urlStr: String,
+    stagingDir: File,
+    onProgress: (AlpineInstallProgress) -> Unit = {},
+  ): CartridgeImportResult {
+    val cleanUrl = urlStr.trim()
+    val fileName = cleanUrl.substringAfterLast('/').substringBefore('?').ifEmpty { "distro-rootfs.tar.xz" }
+    val tempArchive = File(stagingDir, "dl_${System.currentTimeMillis()}_$fileName")
+    try {
+      onProgress(AlpineInstallProgress(stage = "download", detail = "Descargando $fileName..."))
+      downloadWithProgress(urlStr = cleanUrl, destFile = tempArchive) { read, total ->
+        onProgress(
+          AlpineInstallProgress(
+            stage = "download",
+            detail = "Descargando $fileName",
+            bytesDownloaded = read,
+            totalBytes = total,
+          )
+        )
+      }
+      onProgress(AlpineInstallProgress(stage = "extract", detail = "Extrayendo $fileName en cartucho aislado..."))
+      return tempArchive.inputStream().buffered().use { raw ->
+        CartridgeArchive.importCloneFromArchive(
+          repository = repository,
+          rawName = rawName,
+          inputStream = raw,
+        )
+      }
+    } finally {
+      runCatching { tempArchive.delete() }
+    }
+  }
+
+  private data class DeferredHardlink(
+    val sourceRelPath: String,
+    val destFile: File,
+    val mode: Int,
+  )
+
+  private fun extractTarStream(
+    tarStream: InputStream,
+    destRoot: File,
+    preserveExisting: Set<String>,
+    onEntry: ((Int, String) -> Unit)?,
   ): TarExtractionStats {
     destRoot.mkdirs()
     val canonicalRoot = destRoot.canonicalFile
@@ -346,6 +442,7 @@ object AlpineRootfsInstaller {
     var hardlinksCreated = 0
     var dirsCreated = 0
     var entryCount = 0
+    val deferredHardlinks = mutableListOf<DeferredHardlink>()
 
     var paxNextPath: String? = null
     var paxNextLink: String? = null
@@ -353,7 +450,7 @@ object AlpineRootfsInstaller {
     var gnuLongName: String? = null
     var gnuLongLink: String? = null
 
-    GZIPInputStream(BufferedInputStream(inputStream, 16 * 1024)).use { gz ->
+    tarStream.use { gz ->
       while (true) {
         val readHdr = readFullyOrEof(gz, header)
         if (readHdr == 0 || header.contentEquals(zeroBlock)) break
@@ -405,6 +502,7 @@ object AlpineRootfsInstaller {
         }
 
         val targetFile = File(canonicalRoot, entryPath)
+        ensureExtractParentDir(canonicalRoot, entryPath)
         val parentCanonical = (targetFile.parentFile ?: canonicalRoot).canonicalFile
         if (!isInsideRoot(canonicalRoot, parentCanonical) ||
           !isInsideRoot(canonicalRoot, File(parentCanonical, targetFile.name))
@@ -422,7 +520,6 @@ object AlpineRootfsInstaller {
             dirsCreated++
           }
           '0' -> {
-            targetFile.parentFile?.mkdirs()
             val shouldPreserve = entryPath in preserveExisting && targetFile.exists()
             if (shouldPreserve) {
               skipExact(gz, size)
@@ -436,7 +533,6 @@ object AlpineRootfsInstaller {
             skipTarPadding(gz, size)
           }
           '2' -> {
-            targetFile.parentFile?.mkdirs()
             deleteLinkOrFileIfNeeded(targetFile)
             val resolvedSymlinkTarget = makeSafeSymlinkTarget(canonicalRoot, targetFile, linkTarget)
             if (resolvedSymlinkTarget != null && createSymlinkCompat(resolvedSymlinkTarget, targetFile)) {
@@ -447,16 +543,14 @@ object AlpineRootfsInstaller {
           }
           '1' -> {
             val relHardTarget = normalizeArchiveRelPath(linkTarget)
-            val srcFile = File(canonicalRoot, relHardTarget)
-            if (relHardTarget.isNotEmpty() && isInsideRoot(canonicalRoot, srcFile) && srcFile.exists()) {
-              targetFile.parentFile?.mkdirs()
-              deleteLinkOrFileIfNeeded(targetFile)
-              val linked = createHardlinkCompat(srcFile, targetFile)
-              if (!linked) {
-                srcFile.copyTo(targetFile, overwrite = true)
-                applyModeBestEffort(targetFile, mode.toInt(), isDir = false)
+            if (relHardTarget.isNotEmpty()) {
+              val srcFile = File(canonicalRoot, relHardTarget)
+              if (isInsideRoot(canonicalRoot, srcFile) && srcFile.exists()) {
+                materializeHardlink(srcFile, targetFile, mode.toInt())
+                hardlinksCreated++
+              } else {
+                deferredHardlinks.add(DeferredHardlink(relHardTarget, targetFile, mode.toInt()))
               }
-              hardlinksCreated++
             }
             skipExact(gz, size)
             skipTarPadding(gz, size)
@@ -470,12 +564,73 @@ object AlpineRootfsInstaller {
       }
     }
 
+    for (pending in deferredHardlinks) {
+      val srcFile = File(canonicalRoot, pending.sourceRelPath)
+      if (isInsideRoot(canonicalRoot, srcFile) && srcFile.exists()) {
+        materializeHardlink(srcFile, pending.destFile, pending.mode)
+        hardlinksCreated++
+      }
+    }
+
     return TarExtractionStats(
       filesExtracted = filesExtracted,
       symlinksCreated = symlinksCreated,
       hardlinksCreated = hardlinksCreated,
       directoriesCreated = dirsCreated,
     )
+  }
+
+  private fun materializeHardlink(srcFile: File, destFile: File, mode: Int) {
+    destFile.parentFile?.mkdirs()
+    deleteLinkOrFileIfNeeded(destFile)
+    if (!createHardlinkCompat(srcFile, destFile)) {
+      srcFile.copyTo(destFile, overwrite = true)
+      applyModeBestEffort(destFile, mode, isDir = false)
+    }
+  }
+
+  /**
+   * Walks parent segments from [canonicalRoot] ensuring every intermediate directory exists,
+   * is owner-writable (preventing EACCES on 0555/0500 rootfs dirs), and materializes targets
+   * of pre-created usr-merge symlinks (such as `bin -> usr/bin` before `usr/bin` appears).
+   */
+  private fun ensureExtractParentDir(canonicalRoot: File, relEntryPath: String) {
+    val parts = relEntryPath.split('/')
+    if (parts.size <= 1) return
+    var curr = canonicalRoot
+    for (i in 0 until parts.size - 1) {
+      val next = File(curr, parts[i])
+      val isSym = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+        runCatching { Files.isSymbolicLink(next.toPath()) }.getOrDefault(false)) ||
+        runCatching { Os.readlink(next.absolutePath) }.isSuccess
+      if (isSym) {
+        val rawLink = runCatching {
+          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Files.readSymbolicLink(next.toPath()).toString()
+          } else {
+            Os.readlink(next.absolutePath)
+          }
+        }.getOrNull()
+        if (!rawLink.isNullOrEmpty()) {
+          val resolved = if (rawLink.startsWith("/")) {
+            File(canonicalRoot, normalizeArchiveRelPath(rawLink)).canonicalFile
+          } else {
+            File(curr, rawLink).canonicalFile
+          }
+          if (isInsideRoot(canonicalRoot, resolved)) {
+            resolved.mkdirs()
+            runCatching { Os.chmod(resolved.absolutePath, 0b111_101_101) }
+            curr = resolved
+            continue
+          }
+        }
+      }
+      if (!next.exists()) {
+        next.mkdirs()
+      }
+      runCatching { Os.chmod(next.absolutePath, 0b111_101_101) }
+      curr = next
+    }
   }
 
   /**
@@ -537,7 +692,13 @@ object AlpineRootfsInstaller {
   }
 
   private fun applyModeBestEffort(file: File, mode: Int, isDir: Boolean) {
-    val cleanMode = if (mode > 0) mode and 0b111_111_111 else if (isDir) 0b111_101_101 else 0b110_100_100
+    val baseMode = if (mode > 0) mode and 0b111_111_111 else if (isDir) 0b111_101_101 else 0b110_100_100
+    // Without root (CAP_DAC_OVERRIDE), owner rwx on dirs and rw on files prevent extraction/copy-up lockouts
+    val cleanMode = if (isDir) {
+      baseMode or 0b111_000_000
+    } else {
+      baseMode or 0b110_000_000
+    }
     runCatching { Os.chmod(file.absolutePath, cleanMode) }
     if (!isDir && (cleanMode and 0b001_000_000) != 0) {
       file.setExecutable(true, false)

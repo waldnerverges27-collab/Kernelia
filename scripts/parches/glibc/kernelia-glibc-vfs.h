@@ -13,10 +13,11 @@
 #ifdef __aarch64__
 
 /* Interceptores a aplicar antes de svc #0 en syscalls *at / UID / seccomp fallback:
- *  - __NR_openat (56), __NR_faccessat (48), __NR_newfstatat (79), __NR_statx (291)
+ *  - __NR_openat (56), __NR_openat2 (437), __NR_faccessat (48), __NR_newfstatat (79), __NR_statx (291)
  *  - __NR_mkdirat (34), __NR_unlinkat (35), __NR_symlinkat (36), __NR_linkat (37), __NR_renameat (38)
- *  - __NR_getcwd (17): recorta KERNELIA_UPPER / KERNELIA_LOWER / KERNELIA_ROOT
- *  - __NR_clone3 (435) -> retorno -ENOSYS si seccomp-bpf Android bloquea clone3
+ *  - __NR_chroot (51), __NR_mknodat (33) -> chroot virtual COW y nodos de dispositivo virtuales
+ *  - __NR_getcwd (17): recorta KERNELIA_UPPER / KERNELIA_LOWER / KERNELIA_ROOT y chroot virtual
+ *  - __NR_clone3 (435), __NR_fchmodat2 (452), __NR_rseq (293) -> -ENOSYS seguro en seccomp-bpf
  *  - __NR_getuid/__NR_geteuid/__NR_getgid/__NR_getegid -> 0 cuando KERNELIA_FAKE_ROOT=1
  */
 long __kernelia_glibc_syscall6(long nr, long a0, long a1, long a2,

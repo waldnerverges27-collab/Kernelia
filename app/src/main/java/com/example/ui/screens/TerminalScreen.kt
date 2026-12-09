@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -21,12 +23,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ClearAll
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -34,13 +39,17 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -48,6 +57,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -59,7 +69,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -70,10 +82,14 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.TerminalUiState
 import com.example.cartridge.CartridgeInfo
+import com.example.cartridge.PackageEcosystem
+import com.example.terminal.PackageTaskStatus
+import com.example.terminal.TerminalColorTheme
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -97,6 +113,11 @@ fun TerminalScreen(
   onNewTab: () -> Unit = {},
   onSelectTab: (String) -> Unit = {},
   onCloseTab: (String) -> Unit = {},
+  onSelectTheme: (TerminalColorTheme) -> Unit = {},
+  onRunPackageOperation: (title: String, command: String, ecosystem: PackageEcosystem) -> Unit = { _, _, _ -> },
+  onTogglePackageRawLog: () -> Unit = {},
+  onCancelPackageTask: () -> Unit = {},
+  onDismissPackageTask: () -> Unit = {},
 ) {
   val clipboardManager = LocalClipboardManager.current
   val keyboardController = LocalSoftwareKeyboardController.current
@@ -107,6 +128,9 @@ fun TerminalScreen(
   var resetInputCounter by remember { mutableIntStateOf(0) }
   var isInputFocused by remember { mutableStateOf(false) }
   var feedbackToast by remember { mutableStateOf<String?>(null) }
+  var showThemeMenu by remember { mutableStateOf(false) }
+
+  val theme = terminalState.terminalThemeOrDefault()
 
   fun showTransientToast(msg: String) {
     feedbackToast = msg
@@ -172,6 +196,15 @@ fun TerminalScreen(
     }
   }
 
+  val distroLower = activeCartridge?.distroSummary.orEmpty().lowercase()
+  val activeEcosystem = remember(distroLower) {
+    when {
+      "debian" in distroLower || "ubuntu" in distroLower -> PackageEcosystem.APT
+      "arch" in distroLower -> PackageEcosystem.PACMAN
+      else -> PackageEcosystem.APK
+    }
+  }
+
   Column(
     modifier = modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp),
     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -186,7 +219,6 @@ fun TerminalScreen(
     ) {
       terminalState.sessions.forEach { tab ->
         val selected = tab.sessionId == terminalState.activeSessionId
-        val statusDot = if (tab.isRunning) "● " else "○ "
         Row(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -194,7 +226,17 @@ fun TerminalScreen(
           FilterChip(
             selected = selected,
             onClick = { onSelectTab(tab.sessionId) },
-            label = { Text("$statusDot${tab.title}", style = MaterialTheme.typography.labelSmall) },
+            leadingIcon = {
+              Box(
+                modifier = Modifier
+                  .size(8.dp)
+                  .clip(CircleShape)
+                  .background(
+                    if (tab.isRunning) theme.accent else MaterialTheme.colorScheme.outline
+                  )
+              )
+            },
+            label = { Text(tab.title, style = MaterialTheme.typography.labelSmall) },
             modifier = Modifier.heightIn(min = 48.dp).testTag("terminal_tab_${tab.sessionId}"),
           )
           if (selected && terminalState.sessions.size > 1) {
@@ -224,11 +266,12 @@ fun TerminalScreen(
       )
     }
 
-    // Top Session Bar
+    // Modern Top Session Bar
     Surface(
-      shape = RoundedCornerShape(14.dp),
+      shape = RoundedCornerShape(16.dp),
       color = MaterialTheme.colorScheme.surfaceContainer,
-      border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+      border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+      tonalElevation = 3.dp,
       modifier = Modifier.fillMaxWidth(),
     ) {
       Row(
@@ -237,9 +280,13 @@ fun TerminalScreen(
         verticalAlignment = Alignment.CenterVertically,
       ) {
         Column(modifier = Modifier.weight(1f)) {
+          val distroTag = activeCartridge?.distroSummary?.takeIf { it.isNotBlank() }
           Text(
-            text = activeCartridge?.name ?: "Sin cartucho",
-            style = MaterialTheme.typography.titleMedium,
+            text = distroTag ?: activeCartridge?.name ?: "Sin cartucho",
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
           )
           val dims = "${terminalState.snapshot.cols}×${terminalState.snapshot.rows}"
           val fontLabel = "${terminalState.fontSizeSp}sp"
@@ -253,8 +300,10 @@ fun TerminalScreen(
           Text(
             text = statusLabel,
             style = MaterialTheme.typography.labelSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             color = when {
-              terminalState.isRunning -> MaterialTheme.colorScheme.primary
+              terminalState.isRunning -> theme.accent
               terminalState.errorReason != null -> MaterialTheme.colorScheme.error
               else -> MaterialTheme.colorScheme.onSurfaceVariant
             },
@@ -262,6 +311,49 @@ fun TerminalScreen(
         }
 
         Row(verticalAlignment = Alignment.CenterVertically) {
+          Box {
+            IconButton(
+              onClick = { showThemeMenu = true },
+              modifier = Modifier.testTag("terminal_theme_button"),
+            ) {
+              Icon(
+                Icons.Filled.Palette,
+                contentDescription = "Cambiar tema de terminal",
+                tint = theme.accent,
+              )
+            }
+            DropdownMenu(
+              expanded = showThemeMenu,
+              onDismissRequest = { showThemeMenu = false },
+            ) {
+              TerminalColorTheme.entries.forEach { candidate ->
+                DropdownMenuItem(
+                  text = { Text(candidate.label) },
+                  leadingIcon = {
+                    Box(
+                      modifier = Modifier
+                        .size(16.dp)
+                        .clip(CircleShape)
+                        .background(candidate.accent)
+                        .border(1.dp, candidate.bgTop, CircleShape)
+                    )
+                  },
+                  trailingIcon = {
+                    if (candidate == theme) {
+                      Icon(Icons.Filled.Check, contentDescription = null, tint = candidate.accent)
+                    }
+                  },
+                  onClick = {
+                    showThemeMenu = false
+                    onSelectTheme(candidate)
+                    showTransientToast("Tema: ${candidate.label}")
+                  },
+                  modifier = Modifier.testTag("terminal_theme_${candidate.id}"),
+                )
+              }
+            }
+          }
+
           IconButton(
             onClick = { focusTerminalKeyboard(showIme = true) },
             modifier = Modifier.testTag("terminal_keyboard_button"),
@@ -270,7 +362,7 @@ fun TerminalScreen(
               Icons.Filled.Keyboard,
               contentDescription = "Abrir teclado",
               tint = if (isInputFocused) {
-                MaterialTheme.colorScheme.primary
+                theme.accent
               } else {
                 MaterialTheme.colorScheme.onSurfaceVariant
               },
@@ -282,7 +374,7 @@ fun TerminalScreen(
           ) {
             Icon(
               Icons.Filled.Inventory2,
-              contentDescription = "Gestionar paquetes apk",
+              contentDescription = "Gestionar paquetes",
               tint = MaterialTheme.colorScheme.secondary,
             )
           }
@@ -322,7 +414,7 @@ fun TerminalScreen(
     if (terminalState.errorReason != null) {
       Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(14.dp),
         modifier = Modifier.fillMaxWidth().testTag("terminal_error_banner"),
       ) {
         Column(
@@ -341,154 +433,236 @@ fun TerminalScreen(
       }
     }
 
-    // Direct-Interactive VT100 Viewport (Tap to type, Long-press to select/copy)
-    val viewportBorderColor = if (isInputFocused && terminalState.isRunning) {
-      Color(0xFF00E5A3).copy(alpha = 0.55f)
-    } else {
-      MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
-    }
+    // Modern Atmospheric VT100 Viewport + Console Window Chrome + Live Package Progress Overlay
+    val viewportBorderColor by animateColorAsState(
+      targetValue = if (isInputFocused && terminalState.isRunning) {
+        theme.accent.copy(alpha = 0.7f)
+      } else {
+        theme.borderUnfocused
+      },
+      label = "viewport_border",
+    )
 
-    BoxWithConstraints(
+    Column(
       modifier = Modifier
         .weight(1f)
         .fillMaxWidth()
-        .background(Color(0xFF070B10), RoundedCornerShape(14.dp))
-        .border(1.dp, viewportBorderColor, RoundedCornerShape(14.dp))
-        .pointerInput(terminalState.isRunning, terminalState.isStarting) {
-          detectTapGestures(
-            onTap = {
-              if (!terminalState.isRunning && !terminalState.isStarting && terminalState.errorReason == null) {
-                onStartTerminal()
-              }
-              focusTerminalKeyboard(showIme = true)
-            }
+        .clip(RoundedCornerShape(18.dp))
+        .background(
+          Brush.verticalGradient(
+            colors = listOf(theme.bgTop, theme.bgBottom)
           )
-        }
-        .padding(10.dp)
+        )
+        .border(1.2.dp, viewportBorderColor, RoundedCornerShape(18.dp))
         .testTag("terminal_viewport"),
     ) {
-      val textMeasurer = rememberTextMeasurer()
-      val fontSizeSp = terminalState.fontSizeSp.coerceIn(10, 18)
-      val monoStyle = remember(fontSizeSp) {
-        TextStyle(
-          fontFamily = JetBrainsMonoFontFamily,
-          fontSize = fontSizeSp.sp,
-          lineHeight = (fontSizeSp + 4).sp,
-        )
-      }
-      val charSize = remember(textMeasurer, monoStyle) {
-        textMeasurer.measure("M", style = monoStyle).size
-      }
-      val density = LocalDensity.current
-      val maxWidthPx = with(density) { maxWidth.toPx() }
-      val maxHeightPx = with(density) { maxHeight.toPx() }
-
-      val measuredCols = if (charSize.width > 0) (maxWidthPx / charSize.width).toInt().coerceIn(24, 140) else 52
-      val measuredRows = if (charSize.height > 0) (maxHeightPx / charSize.height).toInt().coerceIn(8, 60) else 24
-
-      LaunchedEffect(measuredCols, measuredRows) {
-        if (measuredCols != terminalState.snapshot.cols || measuredRows != terminalState.snapshot.rows) {
-          delay(70)
-          onResize(measuredCols, measuredRows)
-        }
-      }
-
-      // Isolated IME & hardware keyboard input bridge so composing updates never recompose the viewport
-      TerminalInputBridge(
-        focusRequester = focusRequester,
-        resetTrigger = resetInputCounter,
-        applicationCursorKeys = terminalState.snapshot.applicationCursorKeys,
-        onFocusChanged = { focused -> isInputFocused = focused },
-        onSend = ::sendToTerminal,
-        onPaste = ::pasteFromClipboard,
-        modifier = Modifier.align(Alignment.BottomStart),
-      )
-
-      if (terminalState.isStarting) {
-        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-          CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-        }
-      } else {
-        val scrollbackRendered = remember(terminalState.snapshot.scrollbackRevision) {
-          if (terminalState.snapshot.scrollbackCount > 0) {
-            renderScrollbackText(terminalState.snapshot.scrollbackLines)
-          } else {
-            AnnotatedString("")
-          }
-        }
-        val visibleRendered = remember(terminalState.snapshot.revision) {
-          renderVisibleText(terminalState.snapshot)
-        }
-
-        LaunchedEffect(terminalState.snapshot.revision) {
-          if (isNearBottom) {
-            scrollState.scrollTo(scrollState.maxValue)
-          }
-        }
-        LaunchedEffect(measuredRows, isInputFocused) {
-          if (isInputFocused) {
-            scrollState.scrollTo(scrollState.maxValue)
-          }
-        }
-
-        Column(
-          modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(scrollState),
+      // Sleek Window-Chrome Header inside Terminal Frame
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .background(theme.headerBg)
+          .padding(horizontal = 12.dp, vertical = 7.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+      ) {
+        Row(
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalAlignment = Alignment.CenterVertically,
         ) {
-          SelectionContainer {
-            Column(modifier = Modifier.fillMaxWidth()) {
-              if (terminalState.snapshot.scrollbackCount > 0) {
+          val statusDotColor = when {
+            terminalState.isRunning -> theme.accent
+            terminalState.isStarting -> Color(0xFFFBBF24)
+            terminalState.errorReason != null -> Color(0xFFEF4444)
+            else -> theme.defaultFg.copy(alpha = 0.35f)
+          }
+          Box(Modifier.size(8.dp).clip(CircleShape).background(statusDotColor))
+          Box(Modifier.size(8.dp).clip(CircleShape).background(theme.defaultFg.copy(alpha = 0.2f)))
+          Box(Modifier.size(8.dp).clip(CircleShape).background(theme.defaultFg.copy(alpha = 0.14f)))
+          Spacer(Modifier.width(4.dp))
+          Text(
+            text = "${activeCartridge?.id ?: "kernelia"} · ${if (terminalState.preferBash) "bash" else "sh"}",
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+            color = theme.defaultFg.copy(alpha = 0.85f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+
+        Surface(
+          shape = RoundedCornerShape(6.dp),
+          color = theme.accent.copy(alpha = 0.14f),
+        ) {
+          Text(
+            text = theme.label,
+            style = MaterialTheme.typography.labelSmall,
+            color = theme.accent,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+          )
+        }
+      }
+      HorizontalDivider(color = theme.borderUnfocused.copy(alpha = 0.8f))
+
+      val activeTask = terminalState.packageTask
+
+      BoxWithConstraints(
+        modifier = Modifier
+          .weight(1f)
+          .fillMaxWidth()
+          .pointerInput(terminalState.isRunning, terminalState.isStarting) {
+            detectTapGestures(
+              onTap = {
+                if (!terminalState.isRunning && !terminalState.isStarting && terminalState.errorReason == null) {
+                  onStartTerminal()
+                }
+                focusTerminalKeyboard(showIme = true)
+              }
+            )
+          }
+          .padding(10.dp),
+      ) {
+        val textMeasurer = rememberTextMeasurer()
+        val fontSizeSp = terminalState.fontSizeSp.coerceIn(10, 18)
+        val monoStyle = remember(fontSizeSp) {
+          TextStyle(
+            fontFamily = JetBrainsMonoFontFamily,
+            fontSize = fontSizeSp.sp,
+            lineHeight = (fontSizeSp + 4).sp,
+          )
+        }
+        val charSize = remember(textMeasurer, monoStyle) {
+          textMeasurer.measure("M", style = monoStyle).size
+        }
+        val density = LocalDensity.current
+        val maxWidthPx = with(density) { maxWidth.toPx() }
+        val maxHeightPx = with(density) { maxHeight.toPx() }
+
+        val measuredCols = if (charSize.width > 0) (maxWidthPx / charSize.width).toInt().coerceIn(24, 140) else 52
+        val measuredRows = if (charSize.height > 0) (maxHeightPx / charSize.height).toInt().coerceIn(8, 60) else 24
+
+        LaunchedEffect(measuredCols, measuredRows) {
+          if (measuredCols != terminalState.snapshot.cols || measuredRows != terminalState.snapshot.rows) {
+            delay(70)
+            onResize(measuredCols, measuredRows)
+          }
+        }
+
+        // Isolated IME & hardware keyboard input bridge so composing updates never recompose the viewport
+        TerminalInputBridge(
+          focusRequester = focusRequester,
+          resetTrigger = resetInputCounter,
+          applicationCursorKeys = terminalState.snapshot.applicationCursorKeys,
+          onFocusChanged = { focused -> isInputFocused = focused },
+          onSend = ::sendToTerminal,
+          onPaste = ::pasteFromClipboard,
+          modifier = Modifier.align(Alignment.BottomStart),
+        )
+
+        if (terminalState.isStarting && activeTask == null) {
+          Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = theme.accent)
+          }
+        } else {
+          val scrollbackRendered = remember(terminalState.snapshot.scrollbackRevision, theme) {
+            if (terminalState.snapshot.scrollbackCount > 0) {
+              renderScrollbackText(terminalState.snapshot.scrollbackLines, theme = theme)
+            } else {
+              AnnotatedString("")
+            }
+          }
+          val visibleRendered = remember(terminalState.snapshot.revision, theme) {
+            renderVisibleText(terminalState.snapshot, theme = theme)
+          }
+
+          LaunchedEffect(terminalState.snapshot.revision) {
+            if (terminalState.snapshot.scrollbackCount == 0 && scrollState.value > 0) {
+              scrollState.scrollTo(0)
+            } else if (isNearBottom) {
+              scrollState.scrollTo(scrollState.maxValue)
+            }
+          }
+          LaunchedEffect(measuredRows, isInputFocused) {
+            if (isInputFocused) {
+              scrollState.scrollTo(scrollState.maxValue)
+            }
+          }
+
+          Column(
+            modifier = Modifier
+              .fillMaxSize()
+              .verticalScroll(scrollState),
+          ) {
+            SelectionContainer {
+              Column(modifier = Modifier.fillMaxWidth()) {
+                if (terminalState.snapshot.scrollbackCount > 0) {
+                  Text(
+                    text = scrollbackRendered,
+                    style = monoStyle,
+                    color = theme.defaultFg,
+                    modifier = Modifier.fillMaxWidth(),
+                  )
+                }
                 Text(
-                  text = scrollbackRendered,
+                  text = visibleRendered,
                   style = monoStyle,
-                  color = TerminalDefaultFgColor,
-                  modifier = Modifier.fillMaxWidth(),
+                  color = theme.defaultFg,
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("terminal_output_text"),
                 )
               }
+            }
+          }
+
+          if (!terminalState.isRunning && terminalState.errorReason == null && activeTask == null) {
+            Surface(
+              color = theme.headerBg.copy(alpha = 0.92f),
+              shape = RoundedCornerShape(12.dp),
+              border = BorderStroke(1.dp, theme.borderUnfocused),
+              modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp),
+            ) {
               Text(
-                text = visibleRendered,
-                style = monoStyle,
-                color = TerminalDefaultFgColor,
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .testTag("terminal_output_text"),
+                text = "Toca la terminal o ▶ para iniciar el shell",
+                style = MaterialTheme.typography.labelMedium,
+                color = theme.defaultFg.copy(alpha = 0.8f),
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+              )
+            }
+          }
+
+          if (showScrollToBottom && activeTask == null) {
+            SmallFloatingActionButton(
+              onClick = {
+                coroutineScope.launch { scrollState.animateScrollTo(scrollState.maxValue) }
+              },
+              containerColor = theme.headerBg,
+              contentColor = theme.accent,
+              modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(4.dp)
+                .size(48.dp),
+            ) {
+              Icon(
+                Icons.Filled.KeyboardArrowDown,
+                contentDescription = "Ir al final de la terminal",
               )
             }
           }
         }
 
-        if (!terminalState.isRunning && terminalState.errorReason == null) {
-          Surface(
-            color = Color(0xFF0F172A).copy(alpha = 0.88f),
-            shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp),
-          ) {
-            Text(
-              text = "Toca la terminal o ▶ para iniciar el shell",
-              style = MaterialTheme.typography.labelMedium,
-              color = Color(0xFF94A3B8),
-              modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-            )
-          }
-        }
-
-        if (showScrollToBottom) {
-          SmallFloatingActionButton(
-            onClick = {
-              coroutineScope.launch { scrollState.animateScrollTo(scrollState.maxValue) }
-            },
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            contentColor = MaterialTheme.colorScheme.primary,
-            modifier = Modifier
-              .align(Alignment.BottomEnd)
-              .padding(4.dp)
-              .size(48.dp),
-          ) {
-            Icon(
-              Icons.Filled.KeyboardArrowDown,
-              contentDescription = "Ir al final de la terminal",
+        // Compose Package Installer Visual Overlay (keeps raw technical output completely out of the terminal)
+        androidx.compose.animation.AnimatedVisibility(
+          visible = activeTask != null,
+          enter = fadeIn(),
+          exit = fadeOut(),
+          modifier = Modifier.fillMaxSize(),
+        ) {
+          if (activeTask != null) {
+            PackageInstallOverlay(
+              task = activeTask,
+              theme = theme,
+              onToggleRawLog = onTogglePackageRawLog,
+              onCancel = onCancelPackageTask,
+              onDismiss = onDismissPackageTask,
             )
           }
         }
@@ -500,14 +674,14 @@ fun TerminalScreen(
           modifier = Modifier.align(Alignment.TopEnd).padding(4.dp),
         ) {
           Surface(
-            color = Color(0xFF00E5A3),
-            shape = RoundedCornerShape(8.dp),
+            color = theme.accent,
+            shape = RoundedCornerShape(10.dp),
           ) {
             Text(
               text = feedbackToast.orEmpty(),
               style = MaterialTheme.typography.labelSmall,
               fontWeight = FontWeight.SemiBold,
-              color = Color(0xFF070B10),
+              color = theme.cursorFg,
               modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
             )
           }
@@ -531,7 +705,7 @@ fun TerminalScreen(
       OutlinedButton(
         onClick = ::pasteFromClipboard,
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-        shape = RoundedCornerShape(8.dp),
+        shape = RoundedCornerShape(10.dp),
         modifier = Modifier.heightIn(min = 48.dp).testTag("terminal_paste_button"),
       ) {
         Icon(
@@ -546,7 +720,7 @@ fun TerminalScreen(
       OutlinedButton(
         onClick = ::copyAllTerminalText,
         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-        shape = RoundedCornerShape(8.dp),
+        shape = RoundedCornerShape(10.dp),
         modifier = Modifier.heightIn(min = 48.dp).testTag("terminal_copy_button"),
       ) {
         Icon(
@@ -595,7 +769,7 @@ fun TerminalScreen(
         onClick = onZoomOut,
         enabled = terminalState.fontSizeSp > 10,
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-        shape = RoundedCornerShape(8.dp),
+        shape = RoundedCornerShape(10.dp),
         modifier = Modifier.heightIn(min = 48.dp).testTag("terminal_zoom_out_button"),
       ) {
         Text("A-", style = MaterialTheme.typography.labelSmall)
@@ -604,7 +778,7 @@ fun TerminalScreen(
         onClick = onZoomIn,
         enabled = terminalState.fontSizeSp < 18,
         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-        shape = RoundedCornerShape(8.dp),
+        shape = RoundedCornerShape(10.dp),
         modifier = Modifier.heightIn(min = 48.dp).testTag("terminal_zoom_in_button"),
       ) {
         Text("A+", style = MaterialTheme.typography.labelSmall)
@@ -616,7 +790,7 @@ fun TerminalScreen(
       SpecialKeyChip(":") { sendToTerminal(":") }
       SpecialKeyChip(">") { sendToTerminal(">") }
       SpecialKeyChip("ls /") { runQuick("ls -la /") }
-      SpecialKeyChip("alpine") { runQuick("cat /etc/alpine-release && uname -a && id") }
+      SpecialKeyChip("sistema") { runQuick("cat /etc/os-release 2>/dev/null; uname -a && id") }
       if (terminalState.hasBashAvailable) {
         FilterChip(
           selected = terminalState.preferBash,
@@ -633,13 +807,32 @@ fun TerminalScreen(
           modifier = Modifier.heightIn(min = 48.dp).testTag("terminal_shell_chip"),
         )
       }
-      SpecialKeyChip("apk ver") { runQuick("apk --version") }
-      SpecialKeyChip("apk upd") { runQuick("apk update") }
-      SpecialKeyChip("apk nano") { runQuick("apk add nano") }
-      SpecialKeyChip("apk info") { runQuick("apk info") }
+      SpecialKeyChip("${activeEcosystem.cliName} upd") {
+        onRunPackageOperation(
+          "Actualizando índices (${activeEcosystem.cliName})",
+          activeEcosystem.updateCommand(),
+          activeEcosystem,
+        )
+      }
+      SpecialKeyChip("${activeEcosystem.cliName} upg") {
+        onRunPackageOperation(
+          "Actualizando sistema (${activeEcosystem.cliName})",
+          activeEcosystem.upgradeCommand(),
+          activeEcosystem,
+        )
+      }
+      SpecialKeyChip("${activeEcosystem.cliName} nano") {
+        onRunPackageOperation(
+          "Instalando nano",
+          activeEcosystem.installCommand("nano"),
+          activeEcosystem,
+        )
+      }
     }
   }
 }
+
+private fun TerminalUiState.terminalThemeOrDefault(): TerminalColorTheme = theme
 
 @Composable
 private fun SpecialKeyChip(
@@ -650,7 +843,7 @@ private fun SpecialKeyChip(
   OutlinedButton(
     onClick = onClick,
     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-    shape = RoundedCornerShape(8.dp),
+    shape = RoundedCornerShape(10.dp),
     modifier = modifier.heightIn(min = 48.dp),
   ) {
     Text(label, style = MaterialTheme.typography.labelSmall)

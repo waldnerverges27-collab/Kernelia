@@ -37,12 +37,11 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import com.example.terminal.TerminalCell
+import com.example.terminal.TerminalColorTheme
 import com.example.terminal.TerminalSnapshot
 
 internal const val TERMINAL_INPUT_SENTINEL = "  "
 internal val TerminalDefaultFgColor = Color(0xFFE2E8F0)
-private val TerminalCursorBgColor = Color(0xFF00E5A3)
-private val TerminalCursorFgColor = Color(0xFF070B10)
 
 internal data class TerminalBufferEdit(
   val nextFieldValue: TextFieldValue,
@@ -261,28 +260,12 @@ internal fun handleTerminalHardwareKey(
   }
 }
 
-private val ansiPalette = listOf(
-  Color(0xFF1E293B), // 0 black
-  Color(0xFFFF5C6C), // 1 red
-  Color(0xFF00E5A3), // 2 green
-  Color(0xFFFFB020), // 3 yellow
-  Color(0xFF38BDF8), // 4 blue
-  Color(0xFFC084FC), // 5 magenta
-  Color(0xFF2DD4BF), // 6 cyan
-  Color(0xFFE2E8F0), // 7 white
-  Color(0xFF64748B), // 8 bright black
-  Color(0xFFFDA4AF), // 9 bright red
-  Color(0xFF6EE7B7), // 10 bright green
-  Color(0xFFFDE68A), // 11 bright yellow
-  Color(0xFF7DD3FC), // 12 bright blue
-  Color(0xFFD8B4FE), // 13 bright magenta
-  Color(0xFF5EEAD4), // 14 bright cyan
-  Color(0xFFFFFFFF), // 15 bright white
-)
-
-internal fun xterm256Color(index: Int): Color? {
+internal fun xterm256Color(
+  index: Int,
+  palette: List<Color> = TerminalColorTheme.CYBER.ansiPalette,
+): Color? {
   if (index < 0 || index > 255) return null
-  if (index < 16) return ansiPalette[index]
+  if (index < 16) return palette.getOrNull(index)
   if (index < 232) {
     val cube = index - 16
     val r6 = cube / 36
@@ -295,20 +278,28 @@ internal fun xterm256Color(index: Int): Color? {
   return Color(red = gray, green = gray, blue = gray)
 }
 
-internal fun renderScrollbackText(lines: List<List<TerminalCell>>): AnnotatedString =
+internal fun renderScrollbackText(
+  lines: List<List<TerminalCell>>,
+  theme: TerminalColorTheme = TerminalColorTheme.CYBER,
+): AnnotatedString =
   renderLinesToAnnotatedString(
     lines = lines,
     cursorRow = -1,
     cursorCol = -1,
     appendTrailingNewline = false,
+    theme = theme,
   )
 
-internal fun renderVisibleText(snapshot: TerminalSnapshot): AnnotatedString =
+internal fun renderVisibleText(
+  snapshot: TerminalSnapshot,
+  theme: TerminalColorTheme = TerminalColorTheme.CYBER,
+): AnnotatedString =
   renderLinesToAnnotatedString(
     lines = snapshot.visibleLines,
     cursorRow = if (snapshot.cursorVisible) snapshot.cursorRow else -1,
     cursorCol = if (snapshot.cursorVisible) snapshot.cursorCol else -1,
     appendTrailingNewline = false,
+    theme = theme,
   )
 
 /**
@@ -320,6 +311,7 @@ internal fun renderLinesToAnnotatedString(
   cursorRow: Int,
   cursorCol: Int,
   appendTrailingNewline: Boolean,
+  theme: TerminalColorTheme = TerminalColorTheme.CYBER,
 ): AnnotatedString = buildAnnotatedString {
   lines.forEachIndexed { rowIdx, line ->
     val lastNonSpace = line.indexOfLast {
@@ -368,11 +360,11 @@ internal fun renderLinesToAnnotatedString(
       if (isDefaultRun) {
         for (c in runStart until runEnd) append(line[c].ch)
       } else {
-        val fg = xterm256Color(fgIdx) ?: TerminalDefaultFgColor
-        val bg = xterm256Color(bgIdx) ?: Color.Transparent
-        val effectiveFg = if (firstCursor || inverse) TerminalCursorFgColor else fg
+        val fg = xterm256Color(fgIdx, theme.ansiPalette) ?: theme.defaultFg
+        val bg = xterm256Color(bgIdx, theme.ansiPalette) ?: Color.Transparent
+        val effectiveFg = if (firstCursor || inverse) theme.cursorFg else fg
         val effectiveBg = when {
-          firstCursor -> TerminalCursorBgColor
+          firstCursor -> theme.cursorBg
           inverse -> fg
           else -> bg
         }

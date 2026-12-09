@@ -126,23 +126,105 @@ class CartridgeRepository(
       File(baseRootfs, "bin/busybox").exists() &&
       File(baseRootfs, "lib/ld-musl-aarch64.so.1").exists()
 
-  fun resolvePhysicalFile(cartridge: CartridgeInfo, virtualPath: String): File? {
+  fun resolvePhysicalFile(cartridge: CartridgeInfo, virtualPath: String): File? =
+    resolveMergedEntry(cartridge, virtualPath, followLastSymlink = true)?.first
+
+  private fun resolveMergedEntry(
+    cartridge: CartridgeInfo,
+    virtualPath: String,
+    followLastSymlink: Boolean,
+    depth: Int = 0,
+  ): Triple<File, CowLayerOrigin, String>? {
+    if (depth > 16) return null
     val cleanRel = normalizeVirtualPath(virtualPath)
-    if (cleanRel.isEmpty()) return null
     val upperRoot = cartridge.upperPath?.let { File(it) }
-    if (upperRoot != null && isWhiteouted(upperRoot, cleanRel)) return null
-    val upperFile = upperRoot?.let { File(it, cleanRel) }
-    if (upperFile != null && upperFile.exists()) return upperFile
-    if (upperRoot != null && isLowerBlockedByOpaque(upperRoot, cleanRel)) return null
-    val lowerFile = File(cartridge.lowerPath, cleanRel)
-    return if (lowerFile.exists()) lowerFile else null
+    val lowerRoot = File(cartridge.lowerPath)
+    if (cleanRel.isEmpty()) {
+      return if (upperRoot != null && upperRoot.exists()) {
+        Triple(upperRoot, CowLayerOrigin.UPPER, "")
+      } else {
+        Triple(lowerRoot, CowLayerOrigin.LOWER, "")
+      }
+    }
+
+    val parts = cleanRel.split("/")
+    val curParts = mutableListOf<String>()
+    var lastPair: Triple<File, CowLayerOrigin, String>? = null
+
+    for (i in parts.indices) {
+      curParts.add(parts[i])
+      val curRel = curParts.joinToString("/")
+      if (upperRoot != null && isWhiteouted(upperRoot, curRel)) return null
+      val opaqueBlocked = upperRoot != null && isLowerBlockedByOpaque(upperRoot, curRel)
+
+      val upperFile = upperRoot?.let { File(it, curRel) }
+      val lowerFile = File(lowerRoot, curRel)
+      val upperSym = upperFile?.let { readSymlinkRaw(it) }
+      val lowerSym = if (!opaqueBlocked) readSymlinkRaw(lowerFile) else null
+
+      val upperExists = upperFile != null && (upperSym != null || upperFile.exists())
+      val lowerExists = !opaqueBlocked && (lowerSym != null || lowerFile.exists())
+
+      val (chosenFile, chosenOrigin, symTarget) = when {
+        upperExists -> {
+          val org = if (lowerExists) CowLayerOrigin.COPY_UP else CowLayerOrigin.UPPER
+          Triple(upperFile!!, org, upperSym)
+        }
+        lowerExists -> Triple(lowerFile, CowLayerOrigin.LOWER, lowerSym)
+        else -> return null
+      }
+
+      if (symTarget != null && (i < parts.lastIndex || followLastSymlink)) {
+        val isHostTarget = symTarget.startsWith("/system/") ||
+          symTarget.startsWith("/data/") ||
+          symTarget.startsWith("/apex/") ||
+          symTarget.startsWith("/vendor/")
+        if (isHostTarget) {
+          if (i == parts.lastIndex) {
+            return Triple(chosenFile, chosenOrigin, curRel)
+          }
+          return null
+        }
+
+        val resolvedBaseRel = if (symTarget.startsWith("/")) {
+          normalizeVirtualPath(symTarget)
+        } else {
+          val parentRel = curParts.dropLast(1).joinToString("/")
+          normalizeVirtualPath(if (parentRel.isEmpty()) symTarget else "$parentRel/$symTarget")
+        }
+        val tail = parts.subList(i + 1, parts.size).joinToString("/")
+        val redirectedRel = listOf(resolvedBaseRel, tail).filter { it.isNotEmpty() }.joinToString("/")
+        return resolveMergedEntry(
+          cartridge = cartridge,
+          virtualPath = "/$redirectedRel",
+          followLastSymlink = followLastSymlink,
+          depth = depth + 1,
+        )
+      }
+
+      lastPair = Triple(chosenFile, chosenOrigin, curRel)
+    }
+
+    return lastPair
+  }
+
+  private fun readSymlinkRaw(file: File): String? {
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+      val isSym = runCatching { java.nio.file.Files.isSymbolicLink(file.toPath()) }.getOrDefault(false)
+      if (isSym) {
+        return runCatching { java.nio.file.Files.readSymbolicLink(file.toPath()).toString() }.getOrNull()
+      }
+    }
+    return runCatching { Os.readlink(file.absolutePath) }.getOrNull()
   }
 
   fun hasBashInstalled(cartridge: CartridgeInfo? = null): Boolean {
     val bashFile = if (cartridge != null) {
       resolvePhysicalFile(cartridge, "/bin/bash")
+        ?: resolvePhysicalFile(cartridge, "/usr/bin/bash")
     } else {
       File(baseRootfs, "bin/bash").takeIf { it.exists() }
+        ?: File(baseRootfs, "usr/bin/bash").takeIf { it.exists() }
     } ?: return false
     val resolved = runCatching { bashFile.canonicalFile }.getOrDefault(bashFile)
     return com.example.pty.Arm64ElfBuilder.isElf64Aarch64(resolved)
@@ -151,34 +233,72 @@ class CartridgeRepository(
   fun preferredShellExecutable(
     cartridge: CartridgeInfo? = null,
     preferBash: Boolean = false,
-  ): String {
-    if (preferBash && cartridge != null) {
-      resolvePhysicalFile(cartridge, "/bin/bash")?.let { bashFile ->
-        val resolved = runCatching { bashFile.canonicalFile }.getOrDefault(bashFile)
+  ): String = resolveShellSelection(cartridge, preferBash).first
+
+  fun preferredVirtualShellPath(
+    cartridge: CartridgeInfo? = null,
+    preferBash: Boolean = false,
+  ): String? = resolveShellSelection(cartridge, preferBash).second
+
+  private fun resolveShellSelection(
+    cartridge: CartridgeInfo?,
+    preferBash: Boolean,
+  ): Pair<String, String?> {
+    fun findFirstElf(vpaths: List<String>): Pair<String, String?>? {
+      for (vpath in vpaths) {
+        val file = if (cartridge != null) {
+          resolvePhysicalFile(cartridge, vpath)
+        } else {
+          File(baseRootfs, normalizeVirtualPath(vpath)).takeIf { it.exists() }
+        } ?: continue
+        val resolved = runCatching { file.canonicalFile }.getOrDefault(file)
         if (com.example.pty.Arm64ElfBuilder.isElf64Aarch64(resolved)) {
-          return resolved.absolutePath
+          return resolved.absolutePath to vpath
         }
       }
+      return null
     }
+
+    if (preferBash) {
+      findFirstElf(listOf("/bin/bash", "/usr/bin/bash"))?.let { return it }
+    }
+
+    val preferGuestShellFirst = cartridge != null && (
+      detectLibcFlavor(cartridge) in listOf(LibcFlavor.GLIBC, LibcFlavor.GLIBC_PATCHED) ||
+        detectPackageEcosystem(cartridge) in listOf(PackageEcosystem.APT, PackageEcosystem.PACMAN)
+      )
+    if (preferGuestShellFirst) {
+      findFirstElf(
+        listOf(
+          "/bin/bash",
+          "/usr/bin/bash",
+          "/bin/dash",
+          "/usr/bin/dash",
+          "/bin/sh",
+          "/usr/bin/sh",
+          "/bin/busybox",
+        )
+      )?.let { return it }
+    }
+
     val libBusybox = nativeLibDir?.let { File(it, "libbusybox.so") }
     if (libBusybox != null && libBusybox.exists()) {
-      return libBusybox.absolutePath
+      return libBusybox.absolutePath to "/bin/sh"
     }
-    val candidates = if (cartridge != null) {
-      listOfNotNull(
-        resolvePhysicalFile(cartridge, "/bin/busybox"),
-        resolvePhysicalFile(cartridge, "/bin/sh"),
+
+    findFirstElf(
+      listOf(
+        "/bin/busybox",
+        "/bin/bash",
+        "/usr/bin/bash",
+        "/bin/dash",
+        "/usr/bin/dash",
+        "/bin/sh",
+        "/usr/bin/sh",
       )
-    } else {
-      listOf(File(baseRootfs, "bin/busybox"), File(baseRootfs, "bin/sh"))
-    }
-    for (candidate in candidates) {
-      val resolved = runCatching { candidate.canonicalFile }.getOrDefault(candidate)
-      if (com.example.pty.Arm64ElfBuilder.isElf64Aarch64(resolved)) {
-        return resolved.absolutePath
-      }
-    }
-    return "/system/bin/sh"
+    )?.let { return it }
+
+    return "/system/bin/sh" to null
   }
 
   fun listCartridges(): List<CartridgeInfo> {
@@ -191,22 +311,25 @@ class CartridgeRepository(
       val meta = runCatching { JSONObject(metaFile.readText()) }.getOrNull()
       val name = meta?.optString("name", dir.name) ?: dir.name
       val createdAt = meta?.optString("createdAt", "") ?: ""
+      val customLower = meta?.optString("lowerPath", "")
+        ?.takeIf { it.isNotBlank() && File(it).isDirectory }
+      val resolvedLower = customLower ?: baseRootfs.absolutePath
+      val defaultMode = if (customLower != null) "distro-cow" else "kfs-cow"
       val (changes, whiteouts) = countUpperStats(upperDir)
-      items.add(
-        CartridgeInfo(
-          id = dir.name,
-          name = name,
-          baseId = meta?.optString("baseId", baseCartridgeId) ?: baseCartridgeId,
-          isBase = false,
-          mode = meta?.optString("mode", "kfs-cow") ?: "kfs-cow",
-          rootPath = dir.absolutePath,
-          lowerPath = baseRootfs.absolutePath,
-          upperPath = upperDir.absolutePath,
-          createdAt = createdAt,
-          upperChangesCount = changes,
-          whiteoutsCount = whiteouts,
-        )
+      val draft = CartridgeInfo(
+        id = dir.name,
+        name = name,
+        baseId = meta?.optString("baseId", baseCartridgeId) ?: baseCartridgeId,
+        isBase = false,
+        mode = meta?.optString("mode", defaultMode) ?: defaultMode,
+        rootPath = dir.absolutePath,
+        lowerPath = resolvedLower,
+        upperPath = upperDir.absolutePath,
+        createdAt = createdAt,
+        upperChangesCount = changes,
+        whiteoutsCount = whiteouts,
       )
+      items.add(draft.copy(distroSummary = detectDistroSummary(draft)))
     }
     return items
   }
@@ -236,33 +359,133 @@ class CartridgeRepository(
         copyUpperTreePreservingSymlinks(sourceUpper, upperDir)
       }
     }
+    val sourceLower = source?.takeIf { !it.isBase }
+      ?.lowerPath
+      ?.takeIf { it.isNotBlank() && File(it).isDirectory }
+      ?: baseRootfs.absolutePath
+    val usesCustomLower = File(sourceLower).canonicalPath != baseRootfs.canonicalPath
+    val resolvedBaseId = if (usesCustomLower) source?.baseId ?: baseCartridgeId else baseCartridgeId
+    val resolvedMode = if (usesCustomLower) "distro-cow" else "kfs-cow"
+
     val (changes, whiteouts) = countUpperStats(upperDir)
     val created = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
     val meta = JSONObject().apply {
       put("id", candidateId)
       put("name", rawName.trim().ifEmpty { candidateId })
-      put("baseId", baseCartridgeId)
+      put("baseId", resolvedBaseId)
+      if (usesCustomLower) {
+        put("lowerPath", sourceLower)
+      }
       if (source != null && !source.isBase) {
         put("parentId", source.id)
       }
-      put("mode", "kfs-cow")
+      put("mode", resolvedMode)
       put("createdAt", created)
     }
     File(cloneDir, "meta.json").writeText(meta.toString(2))
 
-    return CartridgeInfo(
+    val createdInfo = CartridgeInfo(
       id = candidateId,
       name = meta.getString("name"),
-      baseId = baseCartridgeId,
+      baseId = resolvedBaseId,
       isBase = false,
-      mode = "kfs-cow",
+      mode = resolvedMode,
       rootPath = cloneDir.absolutePath,
-      lowerPath = baseRootfs.absolutePath,
+      lowerPath = sourceLower,
       upperPath = upperDir.absolutePath,
       createdAt = created,
       upperChangesCount = changes,
       whiteoutsCount = whiteouts,
     )
+    return createdInfo.copy(distroSummary = detectDistroSummary(createdInfo))
+  }
+
+  /**
+   * If an imported archive extracted into `upper` turns out to be a complete standalone Linux rootfs
+   * (e.g., Debian, Ubuntu, Arch, Void, Fedora or custom Alpine without COW whiteouts), promotes it
+   * into an isolated `rootfs` lower layer (`mode = "distro-cow"`) with an empty writable `upper` layer
+   * so base-0.1.0 files never bleed into the imported distribution.
+   */
+  fun promoteUpperToStandaloneDistroRootfs(cartridge: CartridgeInfo): CartridgeInfo {
+    if (cartridge.isBase) return cartridge
+    val upperDir = cartridge.upperPath?.let { File(it) } ?: return cartridge
+    if (!looksLikeStandaloneLinuxRootfs(upperDir)) return cartridge
+
+    val cartridgeDir = File(cartridge.rootPath)
+    val rootfsDir = File(cartridgeDir, "rootfs")
+    if (rootfsDir.exists()) {
+      rootfsDir.deleteRecursively()
+    }
+    if (!upperDir.renameTo(rootfsDir)) {
+      return cartridge
+    }
+    val freshUpper = File(cartridgeDir, "upper").apply { mkdirs() }
+
+    listOf("proc", "tmp", "root", "dev", "run", "etc").forEach { rel ->
+      File(rootfsDir, rel).mkdirs()
+    }
+    writeIfMissing(
+      File(rootfsDir, "etc/resolv.conf"),
+      "nameserver 8.8.8.8\nnameserver 1.1.1.1\n",
+    )
+    writeIfMissing(
+      File(rootfsDir, "etc/hosts"),
+      "127.0.0.1 localhost kernelia\n::1 localhost kernelia\n",
+    )
+    writeIfMissing(File(rootfsDir, "etc/hostname"), "kernelia\n")
+
+    val metaFile = File(cartridgeDir, "meta.json")
+    val meta = runCatching { JSONObject(metaFile.readText()) }.getOrElse { JSONObject() }
+    meta.put("id", cartridge.id)
+    meta.put("name", cartridge.name)
+    meta.put("baseId", cartridge.id)
+    meta.put("mode", "distro-cow")
+    meta.put("lowerPath", rootfsDir.absolutePath)
+    meta.remove("parentId")
+    metaFile.writeText(meta.toString(2))
+
+    val promoted = cartridge.copy(
+      baseId = cartridge.id,
+      mode = "distro-cow",
+      lowerPath = rootfsDir.absolutePath,
+      upperPath = freshUpper.absolutePath,
+      upperChangesCount = 0,
+      whiteoutsCount = 0,
+    )
+    ensureDistroCompatibilityFiles(promoted)
+    val (changes, whiteouts) = countUpperStats(freshUpper)
+    return promoted.copy(
+      upperChangesCount = changes,
+      whiteoutsCount = whiteouts,
+      distroSummary = detectDistroSummary(promoted),
+    )
+  }
+
+  private fun looksLikeStandaloneLinuxRootfs(dir: File): Boolean {
+    if (!dir.isDirectory) return false
+    val hasShellOrUsrBin = File(dir, "usr/bin").isDirectory ||
+      File(dir, "bin/sh").exists() ||
+      File(dir, "bin/bash").exists() ||
+      File(dir, "usr/bin/bash").exists()
+    if (!hasShellOrUsrBin) return false
+
+    val hasDistroOrLibc = listOf(
+      "etc/os-release",
+      "etc/alpine-release",
+      "etc/debian_version",
+      "var/lib/dpkg",
+      "var/lib/pacman",
+      "lib/ld-linux-aarch64.so.1",
+      "lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+      "usr/lib/ld-linux-aarch64.so.1",
+      "lib/ld-musl-aarch64.so.1",
+    ).any { File(dir, it).exists() }
+    if (!hasDistroOrLibc) return false
+
+    val hasWhiteoutMarkers = dir.walkTopDown().any { f ->
+      f.name.startsWith(WHITEOUT_PREFIX)
+    }
+    return !hasWhiteoutMarkers
   }
 
   private fun copyUpperTreePreservingSymlinks(srcDir: File, dstDir: File) {
@@ -293,14 +516,48 @@ class CartridgeRepository(
 
   fun deleteClone(cartridge: CartridgeInfo) {
     if (cartridge.isBase) return
-    File(cartridge.rootPath).deleteRecursively()
+    val targetDir = File(cartridge.rootPath)
+    val ownedRootfs = File(targetDir, "rootfs")
+    if (ownedRootfs.exists() && ownedRootfs.isDirectory) {
+      val ownedCanonical = ownedRootfs.canonicalPath
+      val dependentDirs = instanciasDir.listFiles()
+        ?.filter { it.isDirectory && it.canonicalPath != targetDir.canonicalPath }
+        ?.filter { sibling ->
+          val meta = runCatching { JSONObject(File(sibling, "meta.json").readText()) }.getOrNull()
+          val lower = meta?.optString("lowerPath", "") ?: ""
+          lower.isNotBlank() && runCatching { File(lower).canonicalPath }.getOrNull() == ownedCanonical
+        }
+        ?.sortedBy { it.name }
+        .orEmpty()
+
+      if (dependentDirs.isNotEmpty()) {
+        val newOwnerDir = dependentDirs.first()
+        val relocatedRootfs = File(newOwnerDir, "rootfs")
+        if (ownedRootfs.renameTo(relocatedRootfs)) {
+          dependentDirs.forEach { sibling ->
+            val metaFile = File(sibling, "meta.json")
+            val meta = runCatching { JSONObject(metaFile.readText()) }.getOrElse { JSONObject() }
+            meta.put("lowerPath", relocatedRootfs.absolutePath)
+            meta.put("baseId", newOwnerDir.name)
+            metaFile.writeText(meta.toString(2))
+          }
+        }
+      }
+    }
+    targetDir.deleteRecursively()
   }
 
   fun buildEnvironment(cartridge: CartridgeInfo): Map<String, String> = buildMap {
     val usesKexecGuest = preferredShellExecutable(cartridge) != "/system/bin/sh"
     val homeDir = if (usesKexecGuest) "/root" else resolveWorkingDir(cartridge)
     put("TERM", "xterm-256color")
+    put("LANG", "C.UTF-8")
+    put("LC_ALL", "C.UTF-8")
     put("HOME", homeDir)
+    put(
+      "TMPDIR",
+      if (usesKexecGuest) "/tmp" else File(cartridge.upperPath ?: cartridge.lowerPath, "tmp").absolutePath
+    )
     put("PS1", "kernelia:${cartridge.id}:\\w\\$ ")
     put(
       "PATH",
@@ -323,6 +580,90 @@ class CartridgeRepository(
     }
   }
 
+  /**
+   * Provisions distro-specific rootless defaults inside the cartridge (`upper` for clones)
+   * such as `/tmp`, APT sandbox bypass (`APT::Sandbox::User "root"`), and clean glibc NSS resolution.
+   */
+  fun ensureDistroCompatibilityFiles(cartridge: CartridgeInfo) {
+    val targetRoot = if (cartridge.isBase) {
+      File(cartridge.lowerPath)
+    } else {
+      File(cartridge.upperPath ?: cartridge.lowerPath)
+    }
+    listOf("tmp", "var/tmp", "dev/shm", "run").forEach { rel ->
+      File(targetRoot, rel).mkdirs()
+    }
+
+    val ecosystem = detectPackageEcosystem(cartridge)
+    if (ecosystem == PackageEcosystem.APT) {
+      listOf(
+        "var/lib/apt/lists/partial",
+        "var/cache/apt/archives/partial",
+        "var/lib/dpkg/updates",
+        "var/lib/dpkg/info",
+        "var/log/apt",
+      ).forEach { rel ->
+        File(targetRoot, rel).mkdirs()
+      }
+      val aptConfPath = "/etc/apt/apt.conf.d/99kernelia-rootless.conf"
+      if (resolvePhysicalFile(cartridge, aptConfPath) == null) {
+        writeFile(
+          cartridge,
+          aptConfPath,
+          "APT::Sandbox::User \"root\";\n" +
+            "Acquire::Retries \"3\";\n" +
+            "DPkg::Options { \"--force-unsafe-io\"; };\n",
+        )
+      }
+    } else if (ecosystem == PackageEcosystem.PACMAN) {
+      listOf(
+        "var/lib/pacman/sync",
+        "var/cache/pacman/pkg",
+        "var/log",
+      ).forEach { rel ->
+        File(targetRoot, rel).mkdirs()
+      }
+      val pacmanConf = resolvePhysicalFile(cartridge, "/etc/pacman.conf")
+      if (pacmanConf != null && pacmanConf.isFile) {
+        val raw = runCatching { pacmanConf.readText() }.getOrDefault("")
+        val patched = AlpinePackageParser.injectPacmanDisableSandbox(raw)
+        if (patched != raw) {
+          writeFile(cartridge, "/etc/pacman.conf", patched)
+        }
+      }
+    }
+
+    val libc = detectLibcFlavor(cartridge)
+    if (libc == LibcFlavor.GLIBC || libc == LibcFlavor.GLIBC_PATCHED) {
+      val nssFile = resolvePhysicalFile(cartridge, "/etc/nsswitch.conf")
+      if (nssFile == null) {
+        writeFile(
+          cartridge,
+          "/etc/nsswitch.conf",
+          "passwd:         files\n" +
+            "group:          files\n" +
+            "shadow:         files\n" +
+            "hosts:          files dns\n" +
+            "networks:       files\n" +
+            "protocols:      files\n" +
+            "services:       files\n",
+        )
+      } else if (nssFile.isFile) {
+        val currentNss = runCatching { nssFile.readText() }.getOrDefault("")
+        val hasSystemdResolve = currentNss.lines().any { line ->
+          val trimmed = line.trim()
+          trimmed.startsWith("hosts:") && trimmed.contains("resolve") && !trimmed.contains("dns")
+        }
+        if (hasSystemdResolve) {
+          val updated = currentNss.lines().joinToString("\n") { line ->
+            if (line.trim().startsWith("hosts:")) "hosts:          files dns" else line
+          } + "\n"
+          writeFile(cartridge, "/etc/nsswitch.conf", updated)
+        }
+      }
+    }
+  }
+
   fun resolveWorkingDir(cartridge: CartridgeInfo): String {
     val upperRoot = cartridge.upperPath?.let { File(it, "root") }
     if (upperRoot != null && upperRoot.exists()) return upperRoot.absolutePath
@@ -335,9 +676,14 @@ class CartridgeRepository(
 
   fun listMergedDir(cartridge: CartridgeInfo, virtualDir: String): List<VirtualFileEntry> {
     val cleanRel = normalizeVirtualPath(virtualDir)
-    val lowerDir = if (cleanRel.isEmpty()) File(cartridge.lowerPath) else File(cartridge.lowerPath, cleanRel)
+    val resolvedRel = if (cleanRel.isEmpty()) {
+      ""
+    } else {
+      resolveMergedEntry(cartridge, virtualDir, followLastSymlink = true)?.third ?: cleanRel
+    }
+    val lowerDir = if (resolvedRel.isEmpty()) File(cartridge.lowerPath) else File(cartridge.lowerPath, resolvedRel)
     val upperDir = cartridge.upperPath?.let {
-      if (cleanRel.isEmpty()) File(it) else File(it, cleanRel)
+      if (resolvedRel.isEmpty()) File(it) else File(it, resolvedRel)
     }
 
     val whiteouts = mutableSetOf<String>()
@@ -345,7 +691,7 @@ class CartridgeRepository(
     val upperRootFile = cartridge.upperPath?.let { File(it) }
     val dirOpaqueBlocked = upperRootFile != null && (
       (upperDir != null && File(upperDir, OPAQUE_MARKER).exists()) ||
-        isLowerBlockedByOpaque(upperRootFile, cleanRel)
+        isLowerBlockedByOpaque(upperRootFile, resolvedRel)
       )
 
     // 1. Inspect upper layer first (files + whiteouts .wh.<name>)
@@ -403,23 +749,13 @@ class CartridgeRepository(
     if (cleanRel.isEmpty()) return VirtualReadResult.BinaryOrError("Ruta inválida")
 
     val upperRoot = cartridge.upperPath?.let { File(it) }
-    val upperFile = upperRoot?.let { File(it, cleanRel) }
-    val lowerFile = File(cartridge.lowerPath, cleanRel)
-
     if (upperRoot != null && isWhiteouted(upperRoot, cleanRel)) {
       return VirtualReadResult.BinaryOrError("El archivo fue eliminado en la capa COW (whiteout).")
     }
-    val opaqueBlocked = upperRoot != null && isLowerBlockedByOpaque(upperRoot, cleanRel)
+    val resolved = resolveMergedEntry(cartridge, virtualPath, followLastSymlink = true)
+      ?: return VirtualReadResult.BinaryOrError("Archivo no encontrado: /$cleanRel")
 
-    val (targetFile, origin) = when {
-      upperFile != null && upperFile.exists() -> {
-        val org = if (!opaqueBlocked && lowerFile.exists()) CowLayerOrigin.COPY_UP else CowLayerOrigin.UPPER
-        upperFile to org
-      }
-      !opaqueBlocked && lowerFile.exists() -> lowerFile to CowLayerOrigin.LOWER
-      else -> return VirtualReadResult.BinaryOrError("Archivo no encontrado: /$cleanRel")
-    }
-
+    val (targetFile, origin, _) = resolved
     if (targetFile.isDirectory) {
       return VirtualReadResult.BinaryOrError("Es un directorio")
     }
@@ -445,7 +781,8 @@ class CartridgeRepository(
     ).any { resolvePhysicalFile(cartridge, it)?.exists() == true }
     if (hasGlibcLinker) {
       val hasPatchShim = resolvePhysicalFile(cartridge, "/lib/libkpatch_glibc.so")?.exists() == true ||
-        resolvePhysicalFile(cartridge, "/lib/aarch64-linux-gnu/libkpatch_glibc.so")?.exists() == true
+        resolvePhysicalFile(cartridge, "/lib/aarch64-linux-gnu/libkpatch_glibc.so")?.exists() == true ||
+        resolvePhysicalFile(cartridge, "/usr/lib/libkpatch_glibc.so")?.exists() == true
       return if (hasPatchShim) LibcFlavor.GLIBC_PATCHED else LibcFlavor.GLIBC
     }
     val hasMusl = resolvePhysicalFile(cartridge, "/lib/ld-musl-aarch64.so.1")?.exists() == true
@@ -454,21 +791,56 @@ class CartridgeRepository(
 
   fun detectPackageEcosystem(cartridge: CartridgeInfo): PackageEcosystem {
     if (resolvePhysicalFile(cartridge, "/lib/apk/db/installed")?.isFile == true ||
-      resolvePhysicalFile(cartridge, "/etc/apk/repositories")?.isFile == true
+      resolvePhysicalFile(cartridge, "/etc/apk/repositories")?.isFile == true ||
+      resolvePhysicalFile(cartridge, "/etc/alpine-release")?.isFile == true
     ) {
       return PackageEcosystem.APK
     }
     if (resolvePhysicalFile(cartridge, "/var/lib/dpkg/status")?.isFile == true ||
-      resolvePhysicalFile(cartridge, "/etc/apt/sources.list")?.isFile == true
+      resolvePhysicalFile(cartridge, "/etc/apt/sources.list")?.isFile == true ||
+      resolvePhysicalFile(cartridge, "/etc/apt/sources.list.d")?.isDirectory == true ||
+      resolvePhysicalFile(cartridge, "/etc/debian_version")?.isFile == true
     ) {
       return PackageEcosystem.APT
     }
     if (resolvePhysicalFile(cartridge, "/var/lib/pacman/local")?.isDirectory == true ||
-      resolvePhysicalFile(cartridge, "/etc/pacman.conf")?.isFile == true
+      resolvePhysicalFile(cartridge, "/etc/pacman.conf")?.isFile == true ||
+      resolvePhysicalFile(cartridge, "/etc/pacman.d/mirrorlist")?.isFile == true
     ) {
       return PackageEcosystem.PACMAN
     }
-    return if (isAlpineInstalled()) PackageEcosystem.APK else PackageEcosystem.NONE
+    return if (resolvePhysicalFile(cartridge, "/lib/ld-musl-aarch64.so.1")?.exists() == true) {
+      PackageEcosystem.APK
+    } else {
+      PackageEcosystem.NONE
+    }
+  }
+
+  fun detectDistroSummary(cartridge: CartridgeInfo): String {
+    val osRelease = resolvePhysicalFile(cartridge, "/etc/os-release")
+      ?.takeIf { it.isFile }
+      ?.let { runCatching { it.readText() }.getOrNull() }
+      ?.let { AlpinePackageParser.parseOsPrettyName(it) }
+    if (!osRelease.isNullOrBlank()) return osRelease
+
+    resolvePhysicalFile(cartridge, "/etc/alpine-release")
+      ?.takeIf { it.isFile }
+      ?.let { runCatching { it.readText().trim() }.getOrNull() }
+      ?.takeIf { it.isNotEmpty() }
+      ?.let { return "Alpine Linux $it" }
+
+    resolvePhysicalFile(cartridge, "/etc/debian_version")
+      ?.takeIf { it.isFile }
+      ?.let { runCatching { it.readText().trim() }.getOrNull() }
+      ?.takeIf { it.isNotEmpty() }
+      ?.let { return "Debian $it" }
+
+    return when (detectPackageEcosystem(cartridge)) {
+      PackageEcosystem.PACMAN -> "Arch Linux ARM"
+      PackageEcosystem.APT -> "Debian / Ubuntu Linux"
+      PackageEcosystem.APK -> "Alpine Linux"
+      PackageEcosystem.NONE -> "Rootfs Linux"
+    }
   }
 
   fun readApkWorld(cartridge: CartridgeInfo): Set<String> {
@@ -560,26 +932,61 @@ class CartridgeRepository(
   }
 
   fun listCachedCatalogPackages(cartridge: CartridgeInfo): List<CatalogApkPackage> {
-    if (detectPackageEcosystem(cartridge) != PackageEcosystem.APK) return emptyList()
-    val entries = listMergedDir(cartridge, "/var/cache/apk")
-      .filter { !it.isDirectory && it.name.startsWith("APKINDEX.") && it.name.endsWith(".tar.gz") }
-    if (entries.isEmpty()) return emptyList()
-    val merged = linkedMapOf<String, CatalogApkPackage>()
-    for (entry in entries) {
-      val phys = resolvePhysicalFile(cartridge, entry.virtualPath) ?: continue
-      val tag = entry.name.removePrefix("APKINDEX.").removeSuffix(".tar.gz")
-      AlpinePackageParser.readCachedApkIndex(phys, repoTag = tag).forEach { pkg ->
-        if (!merged.containsKey(pkg.name)) {
-          merged[pkg.name] = pkg
+    return when (detectPackageEcosystem(cartridge)) {
+      PackageEcosystem.APK, PackageEcosystem.NONE -> {
+        val entries = listMergedDir(cartridge, "/var/cache/apk")
+          .filter { !it.isDirectory && it.name.startsWith("APKINDEX.") && it.name.endsWith(".tar.gz") }
+        if (entries.isEmpty()) return emptyList()
+        val merged = linkedMapOf<String, CatalogApkPackage>()
+        for (entry in entries) {
+          val phys = resolvePhysicalFile(cartridge, entry.virtualPath) ?: continue
+          val tag = entry.name.removePrefix("APKINDEX.").removeSuffix(".tar.gz")
+          AlpinePackageParser.readCachedApkIndex(phys, repoTag = tag).forEach { pkg ->
+            if (!merged.containsKey(pkg.name)) {
+              merged[pkg.name] = pkg
+            }
+          }
         }
+        merged.values.sortedBy { it.name.lowercase(Locale.US) }
       }
+      PackageEcosystem.APT -> {
+        val entries = listMergedDir(cartridge, "/var/lib/apt/lists")
+          .filter { !it.isDirectory && (it.name.endsWith("_Packages") || it.name == "Packages") }
+          .take(8)
+        if (entries.isEmpty()) return emptyList()
+        val merged = linkedMapOf<String, CatalogApkPackage>()
+        for (entry in entries) {
+          val phys = resolvePhysicalFile(cartridge, entry.virtualPath)?.takeIf { it.isFile } ?: continue
+          if (phys.length() > 16L * 1024L * 1024L) continue
+          val raw = runCatching { phys.readText() }.getOrNull().orEmpty()
+          AlpinePackageParser.parseAptPackagesIndex(raw, repoTag = entry.name, maxEntries = 3000)
+            .forEach { pkg ->
+              if (!merged.containsKey(pkg.name) && merged.size < 3000) {
+                merged[pkg.name] = pkg
+              }
+            }
+          if (merged.size >= 3000) break
+        }
+        merged.values.sortedBy { it.name.lowercase(Locale.US) }
+      }
+      PackageEcosystem.PACMAN -> emptyList()
     }
-    return merged.values.sortedBy { it.name.lowercase(Locale.US) }
   }
 
-  fun clearApkCache(cartridge: CartridgeInfo): Int {
-    val entries = listMergedDir(cartridge, "/var/cache/apk")
-      .filter { !it.isDirectory && (it.name.endsWith(".apk") || it.name.endsWith(".tar.gz")) }
+  fun clearPackageCache(cartridge: CartridgeInfo): Int {
+    val (cacheDir, predicate) = when (detectPackageEcosystem(cartridge)) {
+      PackageEcosystem.APT -> "/var/cache/apt/archives" to { name: String ->
+        name.endsWith(".deb")
+      }
+      PackageEcosystem.PACMAN -> "/var/cache/pacman/pkg" to { name: String ->
+        name.contains(".pkg.tar.")
+      }
+      PackageEcosystem.APK, PackageEcosystem.NONE -> "/var/cache/apk" to { name: String ->
+        name.endsWith(".apk") || name.endsWith(".tar.gz")
+      }
+    }
+    val entries = listMergedDir(cartridge, cacheDir)
+      .filter { !it.isDirectory && predicate(it.name) }
     var removed = 0
     for (entry in entries) {
       deleteEntry(cartridge, entry.virtualPath)
@@ -588,15 +995,55 @@ class CartridgeRepository(
     return removed
   }
 
+  fun clearApkCache(cartridge: CartridgeInfo): Int = clearPackageCache(cartridge)
+
+  fun resolveActiveRepoConfigPath(
+    cartridge: CartridgeInfo,
+    ecosystem: PackageEcosystem = detectPackageEcosystem(cartridge),
+  ): String {
+    return when (ecosystem) {
+      PackageEcosystem.APK, PackageEcosystem.NONE -> "/etc/apk/repositories"
+      PackageEcosystem.PACMAN -> {
+        val mirrorlist = resolvePhysicalFile(cartridge, "/etc/pacman.d/mirrorlist")
+        if (mirrorlist != null && mirrorlist.isFile) {
+          "/etc/pacman.d/mirrorlist"
+        } else if (resolvePhysicalFile(cartridge, "/etc/pacman.conf")?.isFile == true) {
+          "/etc/pacman.conf"
+        } else {
+          "/etc/pacman.d/mirrorlist"
+        }
+      }
+      PackageEcosystem.APT -> {
+        val sourcesList = resolvePhysicalFile(cartridge, "/etc/apt/sources.list")
+          ?.takeIf { it.isFile }
+          ?.let { runCatching { it.readText() }.getOrDefault("") }
+          .orEmpty()
+        val hasActiveSourcesList = sourcesList.lineSequence().any {
+          val t = it.trim()
+          t.isNotEmpty() && !t.startsWith("#")
+        }
+        if (hasActiveSourcesList) {
+          return "/etc/apt/sources.list"
+        }
+        val deb822Candidates = listOf(
+          "/etc/apt/sources.list.d/debian.sources",
+          "/etc/apt/sources.list.d/ubuntu.sources",
+        )
+        deb822Candidates.firstOrNull { resolvePhysicalFile(cartridge, it)?.isFile == true }
+          ?.let { return it }
+
+        val dynamic = listMergedDir(cartridge, "/etc/apt/sources.list.d")
+          .firstOrNull { !it.isDirectory && (it.name.endsWith(".sources") || it.name.endsWith(".list")) }
+        dynamic?.virtualPath ?: "/etc/apt/sources.list"
+      }
+    }
+  }
+
   fun readRepoConfigText(
     cartridge: CartridgeInfo,
     ecosystem: PackageEcosystem = detectPackageEcosystem(cartridge),
   ): String {
-    val path = when (ecosystem) {
-      PackageEcosystem.APK, PackageEcosystem.NONE -> "/etc/apk/repositories"
-      PackageEcosystem.APT -> "/etc/apt/sources.list"
-      PackageEcosystem.PACMAN -> "/etc/pacman.d/mirrorlist"
-    }
+    val path = resolveActiveRepoConfigPath(cartridge, ecosystem)
     val file = resolvePhysicalFile(cartridge, path)?.takeIf { it.isFile } ?: return ""
     return runCatching { file.readText() }.getOrDefault("")
   }
@@ -606,11 +1053,7 @@ class CartridgeRepository(
     ecosystem: PackageEcosystem,
     content: String,
   ) {
-    val path = when (ecosystem) {
-      PackageEcosystem.APK, PackageEcosystem.NONE -> "/etc/apk/repositories"
-      PackageEcosystem.APT -> "/etc/apt/sources.list"
-      PackageEcosystem.PACMAN -> "/etc/pacman.d/mirrorlist"
-    }
+    val path = resolveActiveRepoConfigPath(cartridge, ecosystem)
     val normalized = if (content.isNotEmpty() && !content.endsWith("\n")) "$content\n" else content
     writeFile(cartridge, path, normalized)
   }
@@ -777,7 +1220,8 @@ class CartridgeRepository(
   }
 
   private fun isLowerBlockedByOpaque(upperRoot: File, cleanRel: String): Boolean {
-    if (cleanRel.isEmpty()) return File(upperRoot, OPAQUE_MARKER).exists()
+    if (File(upperRoot, OPAQUE_MARKER).exists()) return true
+    if (cleanRel.isEmpty()) return false
     val parts = cleanRel.split("/")
     var curr = upperRoot
     for (i in 0 until parts.lastIndex) {
@@ -797,19 +1241,22 @@ class CartridgeRepository(
     }
   }
 
-  private fun buildBaseInfo(): CartridgeInfo = CartridgeInfo(
-    id = baseCartridgeId,
-    name = "Base Linux 0.1.0",
-    baseId = baseCartridgeId,
-    isBase = true,
-    mode = "lower-ro",
-    rootPath = baseRootfs.absolutePath,
-    lowerPath = baseRootfs.absolutePath,
-    upperPath = null,
-    createdAt = "Integrada",
-    upperChangesCount = 0,
-    whiteoutsCount = 0,
-  )
+  private fun buildBaseInfo(): CartridgeInfo {
+    val base = CartridgeInfo(
+      id = baseCartridgeId,
+      name = "Base Linux 0.1.0",
+      baseId = baseCartridgeId,
+      isBase = true,
+      mode = "lower-ro",
+      rootPath = baseRootfs.absolutePath,
+      lowerPath = baseRootfs.absolutePath,
+      upperPath = null,
+      createdAt = "Integrada",
+      upperChangesCount = 0,
+      whiteoutsCount = 0,
+    )
+    return base.copy(distroSummary = detectDistroSummary(base))
+  }
 
   private fun countUpperStats(upperDir: File): Pair<Int, Int> {
     var changes = 0

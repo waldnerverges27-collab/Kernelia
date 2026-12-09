@@ -22,6 +22,10 @@ import com.example.pty.PtySession
 import com.example.pty.ShellEngineMode
 import com.example.pty.ShellLaunchOutcome
 import com.example.pty.ShellLauncher
+import com.example.terminal.PackageProgressParser
+import com.example.terminal.PackageTaskStatus
+import com.example.terminal.PackageTaskUiState
+import com.example.terminal.TerminalColorTheme
 import com.example.terminal.TerminalSnapshot
 import com.example.terminal.Vt100Emulator
 import com.example.cartridge.AlpinePackageParser
@@ -65,6 +69,8 @@ data class TerminalUiState(
   val preferBash: Boolean = false,
   val hasBashAvailable: Boolean = false,
   val fontSizeSp: Int = 13,
+  val theme: TerminalColorTheme = TerminalColorTheme.CYBER,
+  val packageTask: PackageTaskUiState? = null,
   val activeSessionId: String = "tab-1",
   val sessions: List<TerminalSessionTab> = emptyList(),
 )
@@ -94,6 +100,7 @@ data class PackagesUiState(
   val communityRepoEnabled: Boolean = false,
   val edgeTestingEnabled: Boolean = false,
   val currentMirrorHost: String? = null,
+  val activeRepoFilePath: String = "/etc/apk/repositories",
   val repositoriesText: String = "",
   val worldText: String = "",
   val statusMessage: String? = null,
@@ -157,6 +164,9 @@ class KerneliaViewModel @JvmOverloads constructor(
     var ctrlArmed: Boolean = false
     var altArmed: Boolean = false
     var preferBash: Boolean = false
+    var packageTask: PackageTaskUiState? = null
+    var packageJob: Job? = null
+    var packageSession: PtySession? = null
   }
 
   private var lastCols = 52
@@ -179,6 +189,7 @@ class KerneliaViewModel @JvmOverloads constructor(
       terminal = TerminalUiState(
         fontSizeSp = prefs.getInt(KEY_TERMINAL_FONT_SP, DEFAULT_TERMINAL_FONT_SP)
           .coerceIn(MIN_TERMINAL_FONT_SP, MAX_TERMINAL_FONT_SP),
+        theme = TerminalColorTheme.fromId(prefs.getString(KEY_TERMINAL_THEME, TerminalColorTheme.CYBER.id)),
         activeSessionId = activeTabId,
         sessions = listOf(
           TerminalSessionTab(
@@ -231,6 +242,7 @@ class KerneliaViewModel @JvmOverloads constructor(
           altArmed = tab.altArmed,
           preferBash = tab.preferBash,
           hasBashAvailable = bashAvail,
+          packageTask = tab.packageTask,
           activeSessionId = tab.sessionId,
           sessions = tabSummaries,
         )
@@ -301,6 +313,58 @@ class KerneliaViewModel @JvmOverloads constructor(
           it.copy(
             isInstallingAlpine = false,
             alpineInstallError = err.message ?: "Error al instalar Alpine ARM64",
+          )
+        }
+      }
+    }
+  }
+
+  fun installRootfsUrlAsDistroClone(name: String, url: String) {
+    val trimmedUrl = url.trim()
+    if (trimmedUrl.isEmpty() || _uiState.value.isInstallingAlpine) return
+    val targetName = name.trim().ifEmpty { "mi-distro" }
+    _uiState.update {
+      it.copy(
+        isInstallingAlpine = true,
+        alpineInstallError = null,
+        alpineInstallProgress = AlpineInstallProgress(
+          stage = "prepare",
+          detail = "Preparando descarga de rootfs aislado '$targetName'...",
+        ),
+        cartridgeStatusMessage = null,
+      )
+    }
+    viewModelScope.launch {
+      val result = runCatching {
+        withContext(Dispatchers.IO) {
+          repository.ensureBaseAssembled()
+          val stagingDir = repository.baseRootfsDir().parentFile ?: repository.baseRootfsDir()
+          AlpineRootfsInstaller.importRootfsFromUrlToClone(
+            repository = repository,
+            rawName = targetName,
+            urlStr = trimmedUrl,
+            stagingDir = stagingDir,
+          ) { progress ->
+            _uiState.update { state -> state.copy(alpineInstallProgress = progress) }
+          }
+        }
+      }
+      result.onSuccess { imported ->
+        _uiState.update {
+          it.copy(
+            isInstallingAlpine = false,
+            alpineInstallError = null,
+            cartridgeStatusMessage = "Instalado '${imported.cartridge.name}' (${imported.cartridge.mode}): ${imported.stats.filesExtracted} archivos, ${imported.stats.symlinksCreated} enlaces.",
+          )
+        }
+        refreshCartridges()
+        selectCartridge(imported.cartridge.id)
+        runDiagnostics()
+      }.onFailure { err ->
+        _uiState.update {
+          it.copy(
+            isInstallingAlpine = false,
+            alpineInstallError = err.message ?: "Error al descargar o extraer rootfs por URL",
           )
         }
       }
@@ -382,19 +446,19 @@ class KerneliaViewModel @JvmOverloads constructor(
 
   fun importCartridgeArchive(name: String, sourceUri: Uri) {
     _uiState.update {
-      it.copy(cartridgeStatusMessage = "Importando respaldo .tar.gz...")
+      it.copy(cartridgeStatusMessage = "Importando rootfs (.tar.gz / .tar.xz)...")
     }
     viewModelScope.launch {
       val result = runCatching {
         withContext(Dispatchers.IO) {
           val resolver = getApplication<Application>().contentResolver
           resolver.openInputStream(sourceUri)?.use { input ->
-            CartridgeArchive.importCloneFromTarGz(
+            CartridgeArchive.importCloneFromArchive(
               repository = repository,
               rawName = name,
               inputStream = input,
             )
-          } ?: error("No se pudo leer el archivo .tar.gz seleccionado")
+          } ?: error("No se pudo leer el archivo seleccionado")
         }
       }
       result.onSuccess { imported ->
@@ -408,7 +472,7 @@ class KerneliaViewModel @JvmOverloads constructor(
       }.onFailure { err ->
         _uiState.update {
           it.copy(
-            cartridgeStatusMessage = "Error al importar .tar.gz: ${err.message ?: "formato inválido"}",
+            cartridgeStatusMessage = "Error al importar archivo: ${err.message ?: "formato inválido"}",
           )
         }
       }
@@ -537,11 +601,17 @@ class KerneliaViewModel @JvmOverloads constructor(
 
     viewModelScope.launch {
       val preferBash = tab.preferBash
+      withContext(Dispatchers.IO) {
+        repository.ensureDistroCompatibilityFiles(resolvedCartridge)
+      }
       val preferred = repository.preferredShellExecutable(resolvedCartridge, preferBash = preferBash)
-      val bashSelected = preferBash && preferred.endsWith("/bash")
+      val virtualShell = repository.preferredVirtualShellPath(resolvedCartridge, preferBash = preferBash)
+      val passVirtualExe = !preferred.endsWith("libbusybox.so") &&
+        preferred != "/system/bin/sh" &&
+        !virtualShell.isNullOrBlank()
       val cwd = repository.resolveWorkingDir(resolvedCartridge)
       val env = repository.buildEnvironment(resolvedCartridge).toMutableMap().apply {
-        put("SHELL", if (bashSelected) "/bin/bash" else "/bin/sh")
+        put("SHELL", virtualShell ?: "/bin/sh")
       }
       val cols = tab.emulator.cols
       val rows = tab.emulator.rows
@@ -555,22 +625,13 @@ class KerneliaViewModel @JvmOverloads constructor(
           rows = rows,
           allowFallbackShell = true,
           asInteractiveShell = true,
-          virtualExePath = if (bashSelected) "/bin/bash" else null,
+          virtualExePath = if (passVirtualExe) virtualShell else null,
         )
       }
 
       when (outcome) {
         is ShellLaunchOutcome.Connected -> {
           tab.ptySession = outcome.session
-          val banner = buildString {
-            append("\u001b[1;32mKernelia\u001b[0m · cartucho=\u001b[36m${resolvedCartridge.id}\u001b[0m · sesión=${tab.sessionId}\r\n")
-            append("Motor: ${outcome.session.mode.label}\r\n")
-            if (outcome.notice != null) {
-              append("\u001b[33mAviso: ${outcome.notice}\u001b[0m\r\n")
-            }
-            append("\r\n")
-          }
-          tab.emulator.feedText(banner)
           tab.isStarting = false
           tab.isRunning = true
           tab.mode = outcome.session.mode
@@ -590,6 +651,15 @@ class KerneliaViewModel @JvmOverloads constructor(
           tab.isRunning = false
           tab.errorReason = outcome.reason
           tab.launchReport = outcome.report
+          tab.packageTask?.let { pending ->
+            if (pending.status == PackageTaskStatus.RUNNING) {
+              tab.packageTask = pending.copy(
+                status = PackageTaskStatus.FAILED,
+                stageLabel = "No se pudo iniciar la shell",
+                errorSummary = outcome.reason,
+              )
+            }
+          }
           publishActiveTerminal()
         }
       }
@@ -675,7 +745,14 @@ class KerneliaViewModel @JvmOverloads constructor(
         for (ignored in dirtySignal) {
           if (tab.sessionId == activeTabId) {
             val snap = tab.emulator.snapshot()
-            _uiState.update { it.copy(terminal = it.terminal.copy(snapshot = snap)) }
+            _uiState.update {
+              it.copy(
+                terminal = it.terminal.copy(
+                  snapshot = snap,
+                  packageTask = tab.packageTask,
+                )
+              )
+            }
           }
           delay(16)
         }
@@ -710,6 +787,144 @@ class KerneliaViewModel @JvmOverloads constructor(
       sendInputToTab(tab, "$command\r")
     } else {
       openCartridgeTerminal(target, initialCommand = command)
+    }
+  }
+
+  fun runPackageOperation(
+    cartridge: CartridgeInfo? = _uiState.value.activeCartridge,
+    title: String,
+    command: String,
+    ecosystem: PackageEcosystem,
+  ) {
+    val target = cartridge ?: return
+    selectCartridge(target.id)
+    val tab = activeTab()
+    tab.cartridgeId = target.id
+    tab.packageJob?.cancel()
+    tab.packageSession?.close()
+    tab.packageSession = null
+
+    val wrapped = PackageProgressParser.wrapCommandWithSentinel(command)
+    val initialTask = PackageTaskUiState(
+      taskId = "pkg-${System.nanoTime()}",
+      title = title,
+      ecosystem = ecosystem,
+      command = command,
+      stageLabel = "Conectando con ${ecosystem.cliName}...",
+    )
+    tab.packageTask = initialTask
+    publishActiveTerminal()
+
+    tab.packageJob = viewModelScope.launch(Dispatchers.IO) {
+      var bgSession: PtySession? = null
+      try {
+        repository.ensureDistroCompatibilityFiles(target)
+        val preferBash = tab.preferBash
+        val preferred = repository.preferredShellExecutable(target, preferBash = preferBash)
+        val virtualShell = repository.preferredVirtualShellPath(target, preferBash = preferBash)
+        val passVirtualExe = !preferred.endsWith("libbusybox.so") &&
+          preferred != "/system/bin/sh" &&
+          !virtualShell.isNullOrBlank()
+        val cwd = repository.resolveWorkingDir(target)
+        val env = repository.buildEnvironment(target).toMutableMap().apply {
+          put("SHELL", virtualShell ?: "/bin/sh")
+          put("DEBIAN_FRONTEND", "noninteractive")
+        }
+
+        val outcome = launcher.launch(
+          preferredExecutable = preferred,
+          cwd = cwd,
+          env = env,
+          cols = 80,
+          rows = 24,
+          allowFallbackShell = true,
+          extraArgs = listOf("-c", wrapped),
+          asInteractiveShell = false,
+          virtualExePath = if (passVirtualExe) virtualShell else null,
+        )
+
+        when (outcome) {
+          is ShellLaunchOutcome.Failed -> {
+            val cur = tab.packageTask
+            if (cur != null && cur.status == PackageTaskStatus.RUNNING) {
+              tab.packageTask = cur.copy(
+                status = PackageTaskStatus.FAILED,
+                stageLabel = "No se pudo iniciar la operación",
+                errorSummary = outcome.reason,
+                technicalLogLines = (cur.technicalLogLines + outcome.reason).takeLast(500),
+              )
+              withContext(Dispatchers.Main.immediate) { publishActiveTerminal() }
+            }
+          }
+          is ShellLaunchOutcome.Connected -> {
+            bgSession = outcome.session
+            tab.packageSession = outcome.session
+            var lastPublishMs = 0L
+            while (isActive && outcome.session.isAlive) {
+              val chunk = outcome.session.readChunk(4096) ?: break
+              val text = String(chunk, StandardCharsets.UTF_8)
+              val activeTask = tab.packageTask ?: break
+              if (activeTask.status != PackageTaskStatus.RUNNING) break
+              val nextTask = PackageProgressParser.consumeChunk(activeTask, text)
+              tab.packageTask = nextTask
+              val now = System.currentTimeMillis()
+              if (nextTask.status != PackageTaskStatus.RUNNING || now - lastPublishMs >= 32L) {
+                lastPublishMs = now
+                withContext(Dispatchers.Main.immediate) { publishActiveTerminal() }
+              }
+              if (nextTask.status != PackageTaskStatus.RUNNING) break
+            }
+            val remaining = tab.packageTask
+            if (remaining != null && remaining.status == PackageTaskStatus.RUNNING) {
+              tab.packageTask = PackageProgressParser.finalizeOnEof(remaining)
+            }
+            withContext(Dispatchers.Main.immediate) {
+              refreshCartridges()
+              publishActiveTerminal()
+            }
+          }
+        }
+      } finally {
+        bgSession?.close()
+        if (tab.packageSession == bgSession) {
+          tab.packageSession = null
+        }
+      }
+    }
+  }
+
+  fun togglePackageRawLog() {
+    val tab = activeTab()
+    val current = tab.packageTask ?: return
+    tab.packageTask = current.copy(showRawLog = !current.showRawLog)
+    publishActiveTerminal()
+  }
+
+  fun dismissPackageTask() {
+    val tab = activeTab()
+    tab.packageJob?.cancel()
+    tab.packageJob = null
+    tab.packageSession?.close()
+    tab.packageSession = null
+    tab.packageTask = null
+    publishActiveTerminal()
+  }
+
+  fun cancelPackageTask() {
+    val tab = activeTab()
+    val current = tab.packageTask ?: return
+    if (current.status == PackageTaskStatus.RUNNING) {
+      tab.packageSession?.writeBytes("\u0003".toByteArray(StandardCharsets.UTF_8))
+      tab.packageSession?.close()
+      tab.packageSession = null
+      tab.packageJob?.cancel()
+      tab.packageJob = null
+      tab.packageTask = current.copy(
+        status = PackageTaskStatus.FAILED,
+        stageLabel = "Operación cancelada",
+        errorSummary = "Cancelado por el usuario.",
+      )
+      publishActiveTerminal()
     }
   }
 
@@ -774,6 +989,12 @@ class KerneliaViewModel @JvmOverloads constructor(
     _uiState.update { it.copy(terminal = it.terminal.copy(fontSizeSp = nextSize)) }
   }
 
+  fun setTerminalTheme(theme: TerminalColorTheme) {
+    if (theme == _uiState.value.terminal.theme) return
+    prefs.edit().putString(KEY_TERMINAL_THEME, theme.id).apply()
+    _uiState.update { it.copy(terminal = it.terminal.copy(theme = theme)) }
+  }
+
   fun resizeTerminal(cols: Int, rows: Int) {
     lastCols = cols
     lastRows = rows
@@ -797,6 +1018,11 @@ class KerneliaViewModel @JvmOverloads constructor(
     tab.ptySession = null
     tab.isRunning = false
     tab.isStarting = false
+    tab.packageJob?.cancel()
+    tab.packageJob = null
+    tab.packageSession?.close()
+    tab.packageSession = null
+    tab.packageTask = null
   }
 
   fun stopTerminalSession() {
@@ -944,6 +1170,7 @@ class KerneliaViewModel @JvmOverloads constructor(
     val libcFlavor: LibcFlavor,
     val installed: List<InstalledApkPackage>,
     val cachedCatalog: List<CatalogApkPackage>,
+    val activeRepoFilePath: String,
     val reposText: String,
     val worldText: String,
   )
@@ -973,6 +1200,7 @@ class KerneliaViewModel @JvmOverloads constructor(
         val ready = repository.isAlpineInstalled() || ecosystem != PackageEcosystem.NONE
         val installed = repository.listInstalledPackages(target)
         val cachedCatalog = repository.listCachedCatalogPackages(target)
+        val activeRepoFilePath = repository.resolveActiveRepoConfigPath(target, ecosystem)
         val reposText = repository.readRepoConfigText(target, ecosystem)
         val worldText = repository.readApkWorldRaw(target)
         LoadedPackageSnapshot(
@@ -981,6 +1209,7 @@ class KerneliaViewModel @JvmOverloads constructor(
           libcFlavor = libcFlavor,
           installed = installed,
           cachedCatalog = cachedCatalog,
+          activeRepoFilePath = activeRepoFilePath,
           reposText = reposText,
           worldText = worldText,
         )
@@ -997,6 +1226,7 @@ class KerneliaViewModel @JvmOverloads constructor(
             communityRepoEnabled = AlpinePackageParser.isCommunityRepoEnabled(snap.reposText),
             edgeTestingEnabled = AlpinePackageParser.isEdgeTestingRepoEnabled(snap.reposText),
             currentMirrorHost = AlpinePackageParser.currentMirrorHost(snap.reposText),
+            activeRepoFilePath = snap.activeRepoFilePath,
             repositoriesText = snap.reposText,
             worldText = snap.worldText,
           )
@@ -1020,8 +1250,14 @@ class KerneliaViewModel @JvmOverloads constructor(
   }
 
   fun selectApkMirror(mirrorBaseUrl: String) {
-    updateApkRepositories(
-      transform = { current -> AlpinePackageParser.setApkMirror(current, mirrorBaseUrl) },
+    val ecosystem = _uiState.value.packages.ecosystem
+    updateRepoConfig(
+      transform = { current ->
+        when (ecosystem) {
+          PackageEcosystem.PACMAN -> AlpinePackageParser.setPacmanMirror(current, mirrorBaseUrl)
+          else -> AlpinePackageParser.setApkMirror(current, mirrorBaseUrl)
+        }
+      },
       notice = "Mirror actualizado a ${mirrorBaseUrl.substringAfter("://").substringBefore("/")}.",
     )
   }
@@ -1030,9 +1266,10 @@ class KerneliaViewModel @JvmOverloads constructor(
     val target = _uiState.value.packages.cartridge ?: return
     val ecosystem = _uiState.value.packages.ecosystem
     viewModelScope.launch {
-      val updated = withContext(Dispatchers.IO) {
+      val (repoPath, updated) = withContext(Dispatchers.IO) {
         repository.saveRepoConfigText(target, ecosystem, rawContent)
-        repository.readRepoConfigText(target, ecosystem)
+        val path = repository.resolveActiveRepoConfigPath(target, ecosystem)
+        path to repository.readRepoConfigText(target, ecosystem)
       }
       refreshCartridges()
       _uiState.update { state ->
@@ -1040,11 +1277,12 @@ class KerneliaViewModel @JvmOverloads constructor(
         state.copy(
           packages = state.packages.copy(
             cartridge = freshCartridge,
+            activeRepoFilePath = repoPath,
             repositoriesText = updated,
             communityRepoEnabled = AlpinePackageParser.isCommunityRepoEnabled(updated),
             edgeTestingEnabled = AlpinePackageParser.isEdgeTestingRepoEnabled(updated),
             currentMirrorHost = AlpinePackageParser.currentMirrorHost(updated),
-            statusMessage = "Configuración de repositorios guardada en capa COW.",
+            statusMessage = "Configuración guardada en $repoPath (capa COW).",
           )
         )
       }
@@ -1054,8 +1292,14 @@ class KerneliaViewModel @JvmOverloads constructor(
   fun cleanPackageCache() {
     val target = _uiState.value.packages.cartridge ?: return
     viewModelScope.launch {
-      val removedCount = withContext(Dispatchers.IO) {
-        repository.clearApkCache(target)
+      val (ecosystem, removedCount) = withContext(Dispatchers.IO) {
+        val eco = repository.detectPackageEcosystem(target)
+        eco to repository.clearPackageCache(target)
+      }
+      val cachePath = when (ecosystem) {
+        PackageEcosystem.APT -> "/var/cache/apt/archives"
+        PackageEcosystem.PACMAN -> "/var/cache/pacman/pkg"
+        PackageEcosystem.APK, PackageEcosystem.NONE -> "/var/cache/apk"
       }
       refreshCartridges()
       refreshPackages(target)
@@ -1063,9 +1307,9 @@ class KerneliaViewModel @JvmOverloads constructor(
         state.copy(
           packages = state.packages.copy(
             statusMessage = if (removedCount > 0) {
-              "Se limpiaron $removedCount archivo(s) de caché en /var/cache/apk."
+              "Se limpiaron $removedCount archivo(s) de caché en $cachePath."
             } else {
-              "No había paquetes o índices en /var/cache/apk."
+              "No había paquetes o índices en $cachePath."
             },
           )
         )
@@ -1076,14 +1320,21 @@ class KerneliaViewModel @JvmOverloads constructor(
   private fun updateApkRepositories(
     transform: (String) -> String,
     notice: String,
+  ) = updateRepoConfig(transform, notice)
+
+  private fun updateRepoConfig(
+    transform: (String) -> String,
+    notice: String,
   ) {
     val target = _uiState.value.packages.cartridge ?: return
+    val ecosystem = _uiState.value.packages.ecosystem
     viewModelScope.launch {
-      val updated = withContext(Dispatchers.IO) {
-        val current = repository.readApkRepositories(target)
+      val (repoPath, updated) = withContext(Dispatchers.IO) {
+        val path = repository.resolveActiveRepoConfigPath(target, ecosystem)
+        val current = repository.readRepoConfigText(target, ecosystem)
         val next = transform(current)
-        repository.saveApkRepositories(target, next)
-        next
+        repository.saveRepoConfigText(target, ecosystem, next)
+        path to next
       }
       refreshCartridges()
       _uiState.update { state ->
@@ -1091,6 +1342,7 @@ class KerneliaViewModel @JvmOverloads constructor(
         state.copy(
           packages = state.packages.copy(
             cartridge = freshCartridge,
+            activeRepoFilePath = repoPath,
             repositoriesText = updated,
             communityRepoEnabled = AlpinePackageParser.isCommunityRepoEnabled(updated),
             edgeTestingEnabled = AlpinePackageParser.isEdgeTestingRepoEnabled(updated),
@@ -1117,18 +1369,30 @@ class KerneliaViewModel @JvmOverloads constructor(
 
   fun openCowChanges(cartridge: CartridgeInfo) {
     if (cartridge.isBase) return
+    _uiState.update {
+      it.copy(
+        cowChanges = CowChangesUiState(
+          isOpen = true,
+          cartridge = cartridge,
+          entries = emptyList(),
+        )
+      )
+    }
     viewModelScope.launch {
       val entries = withContext(Dispatchers.IO) {
         repository.listUpperChanges(cartridge)
       }
       _uiState.update {
-        it.copy(
-          cowChanges = CowChangesUiState(
-            isOpen = true,
-            cartridge = cartridge,
-            entries = entries,
+        if (!it.cowChanges.isOpen || it.cowChanges.cartridge?.id != cartridge.id) {
+          it
+        } else {
+          it.copy(
+            cowChanges = it.cowChanges.copy(
+              cartridge = cartridge,
+              entries = entries,
+            )
           )
-        )
+        }
       }
     }
   }
@@ -1183,5 +1447,6 @@ class KerneliaViewModel @JvmOverloads constructor(
     const val MAX_TERMINAL_FONT_SP = 18
     private const val PREFS_NAME = "kernelia_prefs"
     private const val KEY_TERMINAL_FONT_SP = "terminal_font_sp"
+    private const val KEY_TERMINAL_THEME = "terminal_theme"
   }
 }

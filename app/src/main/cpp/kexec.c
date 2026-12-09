@@ -642,14 +642,22 @@ int main(int argc, char **argv, char **envp) {
   char *injected_preload = NULL;
   int is_glibc_interp = (main_elf.has_interp && strstr(main_elf.interp, "ld-linux") != NULL);
   if (is_glibc_interp && getenv("LD_PRELOAD") == NULL) {
+    static const char *const kPatchCandidates[3] = {
+      "/lib/libkpatch_glibc.so",
+      "/lib/aarch64-linux-gnu/libkpatch_glibc.so",
+      "/usr/lib/libkpatch_glibc.so",
+    };
     char kpatch_phys[512];
-    if (resolve_cartridge_path_cfg("/lib/libkpatch_glibc.so", env_upper, env_lower, env_root,
-                                   kpatch_phys, sizeof(kpatch_phys)) == 0) {
-      const char *preload_val = (has_vfs && !disable_ptrace) ? "/lib/libkpatch_glibc.so" : kpatch_phys;
-      size_t need = strlen("LD_PRELOAD=") + strlen(preload_val) + 1;
-      sp -= need;
-      injected_preload = (char *)sp;
-      snprintf(injected_preload, need, "LD_PRELOAD=%s", preload_val);
+    for (int ci = 0; ci < 3; ci++) {
+      if (resolve_cartridge_path_cfg(kPatchCandidates[ci], env_upper, env_lower, env_root,
+                                     kpatch_phys, sizeof(kpatch_phys)) == 0) {
+        const char *preload_val = (has_vfs && !disable_ptrace) ? kPatchCandidates[ci] : kpatch_phys;
+        size_t need = strlen("LD_PRELOAD=") + strlen(preload_val) + 1;
+        sp -= need;
+        injected_preload = (char *)sp;
+        snprintf(injected_preload, need, "LD_PRELOAD=%s", preload_val);
+        break;
+      }
     }
   }
 

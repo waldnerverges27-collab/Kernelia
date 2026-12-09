@@ -18,6 +18,7 @@ data class CartridgeInfo(
   val createdAt: String,
   val upperChangesCount: Int,
   val whiteoutsCount: Int,
+  val distroSummary: String = "",
 )
 
 data class VirtualFileEntry(

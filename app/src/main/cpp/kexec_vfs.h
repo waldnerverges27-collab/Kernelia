@@ -54,6 +54,7 @@ typedef struct {
   int seq;
   int cur_idx;
   char virtual_exe[512];
+  char virtual_chroot[512];
   char pending_virtual_exe[512];
   char pending_opaque_dir[512];
   SyscallTraceEntry ring[KEXEC_TRACE_RING_CAP];

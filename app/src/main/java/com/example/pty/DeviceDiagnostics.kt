@@ -238,6 +238,7 @@ object DeviceDiagnostics {
       grep -q '^cpu ' /proc/stat
       grep -q '^MemTotal:' /proc/meminfo
       grep -qi 'processor' /proc/cpuinfo
+      grep -q 'rootfs' /proc/mounts
       test -r /proc/uptime
       mkdir -p /tmp/k_rmdir_test && echo x > /tmp/k_rmdir_test/f && rm -rf /tmp/k_rmdir_test
       mkdir -p /etc/apk_opq_test && touch /etc/apk_opq_test/a && rm -rf /etc/apk_opq_test && mkdir -p /etc/apk_opq_test
