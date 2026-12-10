@@ -14,6 +14,12 @@ import com.example.cartridge.CowChangeEntry
 import com.example.cartridge.CowLayerOrigin
 import com.example.cartridge.VirtualFileEntry
 import com.example.cartridge.VirtualReadResult
+import com.example.display.CartridgeDisplayReadiness
+import com.example.display.DisplayConnectionStatus
+import com.example.display.DisplayUiState
+import com.example.display.RfbClient
+import com.example.display.RfbKeySyms
+import com.example.display.buildDisplayBootstrapPlan
 import com.example.pty.AndroidShellLauncher
 import com.example.pty.DeviceDiagnosticReport
 import com.example.pty.DeviceDiagnostics
@@ -22,12 +28,21 @@ import com.example.pty.PtySession
 import com.example.pty.ShellEngineMode
 import com.example.pty.ShellLaunchOutcome
 import com.example.pty.ShellLauncher
+import com.example.terminal.CommandCowDelta
+import com.example.terminal.CowEntryFingerprint
 import com.example.terminal.PackageProgressParser
 import com.example.terminal.PackageTaskStatus
 import com.example.terminal.PackageTaskUiState
 import com.example.terminal.TerminalColorTheme
+import com.example.terminal.TerminalCommandCapsule
+import com.example.terminal.TerminalSecondaryPaneState
 import com.example.terminal.TerminalSnapshot
+import com.example.terminal.TerminalViewMode
+import com.example.terminal.TerminalXRaySnapshot
 import com.example.terminal.Vt100Emulator
+import com.example.terminal.computeCommandCowDelta
+import com.example.terminal.snapshotCowFingerprints
+import com.example.terminal.stripAnsiForCapsule
 import com.example.cartridge.AlpinePackageParser
 import com.example.cartridge.CartridgeArchive
 import com.example.cartridge.CatalogApkPackage
@@ -45,6 +60,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.nio.charset.StandardCharsets
 
 data class TerminalSessionTab(
@@ -70,9 +86,17 @@ data class TerminalUiState(
   val hasBashAvailable: Boolean = false,
   val fontSizeSp: Int = 13,
   val theme: TerminalColorTheme = TerminalColorTheme.CYBER,
+  val viewMode: TerminalViewMode = TerminalViewMode.VT100,
+  val xrayEnabled: Boolean = false,
+  val xray: TerminalXRaySnapshot? = null,
+  val capsules: List<TerminalCommandCapsule> = emptyList(),
   val packageTask: PackageTaskUiState? = null,
   val activeSessionId: String = "tab-1",
   val sessions: List<TerminalSessionTab> = emptyList(),
+  val splitEnabled: Boolean = false,
+  val broadcastInput: Boolean = false,
+  val splitFocusSecondary: Boolean = false,
+  val secondaryPane: TerminalSecondaryPaneState? = null,
 )
 
 data class OpenFileEditorState(
@@ -124,6 +148,7 @@ data class KerneliaUiState(
   val files: FilesUiState = FilesUiState(),
   val packages: PackagesUiState = PackagesUiState(),
   val cowChanges: CowChangesUiState = CowChangesUiState(),
+  val display: DisplayUiState = DisplayUiState(),
   val diagnosticReport: DeviceDiagnosticReport? = null,
   val isProbing: Boolean = false,
   val cartridgeStatusMessage: String? = null,
@@ -167,12 +192,35 @@ class KerneliaViewModel @JvmOverloads constructor(
     var packageTask: PackageTaskUiState? = null
     var packageJob: Job? = null
     var packageSession: PtySession? = null
+    var viewMode: TerminalViewMode = TerminalViewMode.VT100
+    var xrayEnabled: Boolean = false
+    var xray: TerminalXRaySnapshot? = null
+    var xrayFile: File? = null
+    var xrayPollJob: Job? = null
+    val pendingCommandLine = StringBuilder()
+    val capsules = mutableListOf<TerminalCommandCapsule>()
+    var activeCapsuleId: String? = null
+    var activeCapsuleBeforeCow: Map<String, CowEntryFingerprint> = emptyMap()
+    val activeCapsuleOutput = StringBuilder()
+    var activeCapsuleSettleJob: Job? = null
   }
 
   private var lastCols = 52
   private var lastRows = 24
   private var nextTabSeq = 2
+  private var nextCapsuleSeq = 1
   private var activeTabId = "tab-1"
+  private var splitEnabled = false
+  private var secondaryTabId: String? = null
+  private var broadcastInput = false
+  private var splitFocusSecondary = false
+  private var cowPulseRefreshJob: Job? = null
+  private val displayInputDispatcher = Dispatchers.IO.limitedParallelism(1)
+  private var rfbClient: RfbClient? = null
+  private var displayReadJob: Job? = null
+  @Volatile
+  var displayFramebufferPixels: IntArray = IntArray(0)
+    private set
   private val terminalTabs = mutableListOf(
     ManagedTerminalTab(
       sessionId = "tab-1",
@@ -227,6 +275,31 @@ class KerneliaViewModel @JvmOverloads constructor(
         isStarting = it.isStarting,
       )
     }
+    val secTab = if (splitEnabled) {
+      terminalTabs.firstOrNull { it.sessionId == secondaryTabId && it.sessionId != tab.sessionId }
+    } else {
+      null
+    }
+    if (splitEnabled && secTab == null) {
+      splitEnabled = false
+      secondaryTabId = null
+      broadcastInput = false
+      splitFocusSecondary = false
+    }
+    val secondaryState = secTab?.let { s ->
+      val sCartridge = cartridges.firstOrNull { it.id == s.cartridgeId }
+      TerminalSecondaryPaneState(
+        sessionId = s.sessionId,
+        title = s.title,
+        cartridgeId = s.cartridgeId,
+        distroLabel = sCartridge?.distroSummary?.takeIf { it.isNotBlank() } ?: sCartridge?.name.orEmpty(),
+        isRunning = s.isRunning,
+        isStarting = s.isStarting,
+        errorReason = s.errorReason,
+        snapshot = s.emulator.snapshot(),
+        xray = s.xray,
+      )
+    }
     _uiState.update { state ->
       state.copy(
         terminal = state.terminal.copy(
@@ -242,9 +315,17 @@ class KerneliaViewModel @JvmOverloads constructor(
           altArmed = tab.altArmed,
           preferBash = tab.preferBash,
           hasBashAvailable = bashAvail,
+          viewMode = tab.viewMode,
+          xrayEnabled = tab.xrayEnabled,
+          xray = tab.xray,
+          capsules = tab.capsules.toList(),
           packageTask = tab.packageTask,
           activeSessionId = tab.sessionId,
           sessions = tabSummaries,
+          splitEnabled = splitEnabled && secondaryState != null,
+          broadcastInput = broadcastInput && splitEnabled && secondaryState != null,
+          splitFocusSecondary = splitFocusSecondary && splitEnabled && secondaryState != null,
+          secondaryPane = secondaryState,
         )
       )
     }
@@ -271,6 +352,7 @@ class KerneliaViewModel @JvmOverloads constructor(
       )
     }
     refreshFiles()
+    refreshDisplayReadiness()
   }
 
   fun installAlpineRootfs(customTarGzUrl: String? = null) {
@@ -375,12 +457,37 @@ class KerneliaViewModel @JvmOverloads constructor(
     _uiState.update { state ->
       val target = state.cartridges.firstOrNull { it.id == id }
       val bashAvailable = target?.let { repository.hasBashInstalled(it) } ?: false
+      val onlyTab = terminalTabs.singleOrNull()
+      val updatedSessions = if (
+        target != null &&
+          onlyTab != null &&
+          !onlyTab.isRunning &&
+          !onlyTab.isStarting &&
+          onlyTab.executablePath.isEmpty()
+      ) {
+        onlyTab.cartridgeId = target.id
+        onlyTab.title = target.name
+        listOf(
+          TerminalSessionTab(
+            sessionId = onlyTab.sessionId,
+            title = onlyTab.title,
+            cartridgeId = onlyTab.cartridgeId,
+            isRunning = onlyTab.isRunning,
+          )
+        )
+      } else {
+        state.terminal.sessions
+      }
       state.copy(
         activeCartridgeId = id,
-        terminal = state.terminal.copy(hasBashAvailable = bashAvailable),
+        terminal = state.terminal.copy(
+          hasBashAvailable = bashAvailable,
+          sessions = updatedSessions,
+        ),
       )
     }
     refreshFiles("/")
+    refreshDisplayReadiness()
   }
 
   fun cloneBase(name: String, source: CartridgeInfo? = null) {
@@ -573,6 +680,14 @@ class KerneliaViewModel @JvmOverloads constructor(
         selectCartridge(next.cartridgeId)
       }
     }
+    if (secondaryTabId == sessionId) {
+      secondaryTabId = terminalTabs.firstOrNull { it.sessionId != activeTabId }?.sessionId
+      if (secondaryTabId == null) {
+        splitEnabled = false
+        broadcastInput = false
+        splitFocusSecondary = false
+      }
+    }
     publishActiveTerminal()
   }
 
@@ -590,6 +705,14 @@ class KerneliaViewModel @JvmOverloads constructor(
     if (resolvedCartridge.id != _uiState.value.activeCartridgeId) {
       selectCartridge(resolvedCartridge.id)
     }
+    startTabShell(tab, resolvedCartridge, initialCommand)
+  }
+
+  private fun startTabShell(
+    tab: ManagedTerminalTab,
+    resolvedCartridge: CartridgeInfo,
+    initialCommand: String? = null,
+  ) {
 
     stopTabSession(tab)
     tab.emulator.clear()
@@ -610,8 +733,13 @@ class KerneliaViewModel @JvmOverloads constructor(
         preferred != "/system/bin/sh" &&
         !virtualShell.isNullOrBlank()
       val cwd = repository.resolveWorkingDir(resolvedCartridge)
+      val xrayDir = File(getApplication<Application>().filesDir, "kernelia/xray").apply { mkdirs() }
+      val xrayFile = File(xrayDir, "${tab.sessionId}.json").also { it.delete() }
+      tab.xrayFile = xrayFile
+      tab.xray = null
       val env = repository.buildEnvironment(resolvedCartridge).toMutableMap().apply {
         put("SHELL", virtualShell ?: "/bin/sh")
+        put("KERNELIA_XRAY_PATH", xrayFile.absolutePath)
       }
       val cols = tab.emulator.cols
       val rows = tab.emulator.rows
@@ -641,6 +769,9 @@ class KerneliaViewModel @JvmOverloads constructor(
           tab.launchReport = outcome.primaryAttemptReport
           publishActiveTerminal()
           startReaderLoop(tab, outcome.session)
+          if (tab.xrayEnabled) {
+            startXrayPolling(tab)
+          }
           if (!initialCommand.isNullOrBlank()) {
             sendInputToTab(tab, "$initialCommand\r")
           }
@@ -753,6 +884,17 @@ class KerneliaViewModel @JvmOverloads constructor(
                 )
               )
             }
+          } else if (splitEnabled && tab.sessionId == secondaryTabId) {
+            val snap = tab.emulator.snapshot()
+            _uiState.update {
+              val curSec = it.terminal.secondaryPane ?: return@update it
+              if (curSec.sessionId != tab.sessionId) return@update it
+              it.copy(
+                terminal = it.terminal.copy(
+                  secondaryPane = curSec.copy(snapshot = snap)
+                )
+              )
+            }
           }
           delay(16)
         }
@@ -761,14 +903,18 @@ class KerneliaViewModel @JvmOverloads constructor(
         while (isActive && session.isAlive) {
           val chunk = session.readChunk(4096) ?: break
           tab.emulator.feedBytes(chunk)
+          appendCapsuleChunkIfNeeded(tab, chunk)
           dirtySignal.trySend(Unit)
         }
       } finally {
         dirtySignal.close()
         publisherJob.join()
       }
+      finalizeActiveCapsuleNow(tab)
       tab.emulator.feedText("\r\n\u001b[33m[Sesión finalizada]\u001b[0m\r\n")
       tab.isRunning = false
+      tab.xrayPollJob?.cancel()
+      tab.xrayPollJob = null
       publishActiveTerminal()
       withContext(Dispatchers.Main.immediate) {
         refreshCartridges()
@@ -929,7 +1075,22 @@ class KerneliaViewModel @JvmOverloads constructor(
   }
 
   fun sendInput(raw: String) {
-    sendInputToTab(activeTab(), raw)
+    val primary = activeTab()
+    val secondary = if (splitEnabled) {
+      terminalTabs.firstOrNull { it.sessionId == secondaryTabId && it.sessionId != primary.sessionId }
+    } else {
+      null
+    }
+    when {
+      secondary != null && broadcastInput -> {
+        sendInputToTab(primary, raw)
+        sendInputToTab(secondary, raw)
+      }
+      secondary != null && splitFocusSecondary -> {
+        sendInputToTab(secondary, raw)
+      }
+      else -> sendInputToTab(primary, raw)
+    }
   }
 
   private fun sendInputToTab(tab: ManagedTerminalTab, raw: String) {
@@ -958,6 +1119,298 @@ class KerneliaViewModel @JvmOverloads constructor(
     viewModelScope.launch(tab.inputDispatcher) {
       session.writeBytes(bytes)
     }
+
+    trackInputForCommandCapsule(tab, raw)
+
+    if (raw.contains('\r') || raw.contains('\n')) {
+      scheduleCowPulseRefresh(tab.cartridgeId)
+    }
+  }
+
+  private fun trackInputForCommandCapsule(tab: ManagedTerminalTab, raw: String) {
+    if (tab.emulator.snapshot().isAltScreen) {
+      tab.pendingCommandLine.clear()
+      return
+    }
+    for (ch in raw) {
+      when (ch) {
+        '\r', '\n' -> {
+          val cmd = tab.pendingCommandLine.toString().trim()
+          tab.pendingCommandLine.clear()
+          if (cmd.isNotEmpty()) {
+            beginCommandCapsule(tab, cmd)
+          }
+        }
+        '\u007F', '\b' -> {
+          val len = tab.pendingCommandLine.length
+          if (len > 0) tab.pendingCommandLine.deleteCharAt(len - 1)
+        }
+        '\u0003', '\u0015' -> tab.pendingCommandLine.clear()
+        '\u001B' -> Unit
+        else -> if (!ch.isISOControl() && tab.pendingCommandLine.length < 512) {
+          tab.pendingCommandLine.append(ch)
+        }
+      }
+    }
+  }
+
+  private fun beginCommandCapsule(tab: ManagedTerminalTab, command: String) {
+    tab.activeCapsuleSettleJob?.cancel()
+    val prevId = tab.activeCapsuleId
+    if (prevId != null) {
+      val prevIdx = tab.capsules.indexOfFirst { it.id == prevId }
+      if (prevIdx >= 0 && tab.capsules[prevIdx].isRunning) {
+        tab.capsules[prevIdx] = tab.capsules[prevIdx].copy(
+          isRunning = false,
+          completedAtMs = System.currentTimeMillis(),
+        )
+      }
+    }
+
+    val capId = "cap-${nextCapsuleSeq++}"
+    val capsule = TerminalCommandCapsule(
+      id = capId,
+      command = command,
+      cartridgeId = tab.cartridgeId,
+      startedAtMs = System.currentTimeMillis(),
+      isRunning = true,
+    )
+    tab.activeCapsuleId = capId
+    tab.activeCapsuleOutput.clear()
+    tab.activeCapsuleBeforeCow = emptyMap()
+    tab.capsules.add(capsule)
+    while (tab.capsules.size > 40) {
+      tab.capsules.removeAt(0)
+    }
+    if (tab.sessionId == activeTabId) {
+      publishActiveTerminal()
+    }
+
+    val target = _uiState.value.cartridges.firstOrNull { it.id == tab.cartridgeId }
+    if (target != null && !target.isBase) {
+      viewModelScope.launch(Dispatchers.IO) {
+        val before = snapshotCowFingerprints(repository.listUpperChanges(target))
+        if (tab.activeCapsuleId == capId) {
+          tab.activeCapsuleBeforeCow = before
+        }
+      }
+    }
+    scheduleCapsuleSettle(tab, capId)
+  }
+
+  private fun appendCapsuleChunkIfNeeded(tab: ManagedTerminalTab, chunk: ByteArray) {
+    val capId = tab.activeCapsuleId ?: return
+    if (tab.emulator.snapshot().isAltScreen) return
+    val text = stripAnsiForCapsule(String(chunk, StandardCharsets.UTF_8))
+    if (text.isEmpty()) return
+    synchronized(tab.activeCapsuleOutput) {
+      if (tab.activeCapsuleOutput.length < 12_000) {
+        tab.activeCapsuleOutput.append(text)
+      }
+      val rawOut = tab.activeCapsuleOutput.toString()
+      val idx = tab.capsules.indexOfFirst { it.id == capId }
+      if (idx >= 0) {
+        val cap = tab.capsules[idx]
+        val cleaned = cleanCapsuleOutput(rawOut, cap.command)
+        tab.capsules[idx] = cap.copy(outputText = cleaned)
+      }
+    }
+    if (tab.sessionId == activeTabId) {
+      publishActiveTerminal()
+    }
+    scheduleCapsuleSettle(tab, capId)
+  }
+
+  private fun cleanCapsuleOutput(raw: String, command: String): String {
+    var trimmed = raw.trimStart('\n', '\r')
+    if (trimmed.startsWith(command)) {
+      trimmed = trimmed.removePrefix(command).trimStart('\n', '\r')
+    }
+    return trimmed
+  }
+
+  private fun scheduleCapsuleSettle(tab: ManagedTerminalTab, capId: String) {
+    tab.activeCapsuleSettleJob?.cancel()
+    tab.activeCapsuleSettleJob = viewModelScope.launch {
+      delay(480)
+      if (tab.activeCapsuleId != capId) return@launch
+      finalizeActiveCapsuleNow(tab)
+    }
+  }
+
+  private suspend fun finalizeActiveCapsuleNow(tab: ManagedTerminalTab) {
+    val capId = tab.activeCapsuleId ?: return
+    val target = _uiState.value.cartridges.firstOrNull { it.id == tab.cartridgeId }
+    val delta = if (target != null && !target.isBase) {
+      withContext(Dispatchers.IO) {
+        val after = repository.listUpperChanges(target)
+        computeCommandCowDelta(tab.activeCapsuleBeforeCow, after)
+      }
+    } else {
+      CommandCowDelta()
+    }
+    val idx = tab.capsules.indexOfFirst { it.id == capId }
+    if (idx >= 0) {
+      val cur = tab.capsules[idx]
+      tab.capsules[idx] = cur.copy(
+        isRunning = false,
+        completedAtMs = cur.completedAtMs ?: System.currentTimeMillis(),
+        cowDelta = delta,
+      )
+    }
+    tab.activeCapsuleId = null
+    if (tab.sessionId == activeTabId) {
+      publishActiveTerminal()
+    }
+  }
+
+  private fun scheduleCowPulseRefresh(cartridgeId: String) {
+    val target = _uiState.value.cartridges.firstOrNull { it.id == cartridgeId } ?: return
+    if (target.isBase) return
+    cowPulseRefreshJob?.cancel()
+    cowPulseRefreshJob = viewModelScope.launch {
+      delay(450)
+      val list = withContext(Dispatchers.IO) { repository.listCartridges() }
+      _uiState.update { state -> state.copy(cartridges = list) }
+    }
+  }
+
+  fun toggleTerminalViewMode() {
+    val tab = activeTab()
+    tab.viewMode = if (tab.viewMode == TerminalViewMode.VT100) {
+      TerminalViewMode.CAPSULES
+    } else {
+      TerminalViewMode.VT100
+    }
+    publishActiveTerminal()
+  }
+
+  fun toggleTerminalXRay() {
+    val tab = activeTab()
+    tab.xrayEnabled = !tab.xrayEnabled
+    if (tab.xrayEnabled && tab.isRunning) {
+      startXrayPolling(tab)
+    } else if (!tab.xrayEnabled) {
+      tab.xrayPollJob?.cancel()
+      tab.xrayPollJob = null
+    }
+    publishActiveTerminal()
+  }
+
+  private fun startXrayPolling(tab: ManagedTerminalTab) {
+    tab.xrayPollJob?.cancel()
+    val file = tab.xrayFile ?: return
+    tab.xrayPollJob = viewModelScope.launch(Dispatchers.IO) {
+      while (isActive && tab.xrayEnabled && tab.isRunning) {
+        val parsed = runCatching {
+          if (file.isFile) TerminalXRaySnapshot.fromJson(file.readText()) else null
+        }.getOrNull()
+        if (parsed != null && parsed != tab.xray) {
+          tab.xray = parsed
+          if (tab.sessionId == activeTabId || (splitEnabled && tab.sessionId == secondaryTabId)) {
+            withContext(Dispatchers.Main.immediate) { publishActiveTerminal() }
+          }
+        }
+        delay(350)
+      }
+    }
+  }
+
+  // --- Ola 3: Dual-Cartridge Split & Broadcast Input ---
+
+  fun toggleSplitTerminal(targetCartridgeId: String? = null) {
+    if (splitEnabled && targetCartridgeId == null) {
+      splitEnabled = false
+      broadcastInput = false
+      splitFocusSecondary = false
+      publishActiveTerminal()
+      return
+    }
+    val cartridges = _uiState.value.cartridges
+    val primary = activeTab()
+    val desiredCartridge = if (targetCartridgeId != null) {
+      cartridges.firstOrNull { it.id == targetCartridgeId }
+    } else {
+      cartridges.firstOrNull { it.id != primary.cartridgeId }
+        ?: cartridges.firstOrNull { it.id == primary.cartridgeId }
+        ?: _uiState.value.activeCartridge
+    } ?: return
+
+    val existingSecondary = terminalTabs.firstOrNull {
+      it.sessionId != primary.sessionId &&
+        (targetCartridgeId == null || it.cartridgeId == desiredCartridge.id)
+    }
+    val secTab = if (existingSecondary != null) {
+      existingSecondary
+    } else {
+      val seq = nextTabSeq++
+      val newId = "tab-$seq"
+      ManagedTerminalTab(
+        sessionId = newId,
+        cartridgeId = desiredCartridge.id,
+        title = "${desiredCartridge.name} #$seq",
+        cols = lastCols.coerceAtLeast(24),
+        rows = lastRows.coerceAtLeast(8),
+      ).also { terminalTabs.add(it) }
+    }
+    secondaryTabId = secTab.sessionId
+    primary.viewMode = TerminalViewMode.VT100
+    splitEnabled = true
+    publishActiveTerminal()
+    if (!secTab.isRunning && !secTab.isStarting) {
+      startTabShell(secTab, desiredCartridge)
+    }
+  }
+
+  fun toggleBroadcastInput() {
+    if (!splitEnabled) return
+    broadcastInput = !broadcastInput
+    publishActiveTerminal()
+  }
+
+  fun setSplitFocusSecondary(focusSecondary: Boolean) {
+    if (!splitEnabled) return
+    if (splitFocusSecondary == focusSecondary) return
+    splitFocusSecondary = focusSecondary
+    publishActiveTerminal()
+  }
+
+  fun selectSecondaryCartridge(cartridge: CartridgeInfo) {
+    val secTab = terminalTabs.firstOrNull { it.sessionId == secondaryTabId && it.sessionId != activeTabId }
+    if (secTab == null) {
+      toggleSplitTerminal(cartridge.id)
+      return
+    }
+    secTab.cartridgeId = cartridge.id
+    secTab.title = cartridge.name
+    splitEnabled = true
+    publishActiveTerminal()
+    startTabShell(secTab, cartridge)
+  }
+
+  fun resizeSecondaryTerminal(cols: Int, rows: Int) {
+    val secTab = terminalTabs.firstOrNull { it.sessionId == secondaryTabId } ?: return
+    if (cols == secTab.emulator.cols && rows == secTab.emulator.rows) return
+    secTab.emulator.resize(cols, rows)
+    secTab.ptySession?.resize(cols, rows)
+    publishActiveTerminal()
+  }
+
+  fun saveCapsuleAsScript(capsule: TerminalCommandCapsule): String? {
+    val target = _uiState.value.cartridges.firstOrNull { it.id == capsule.cartridgeId }
+      ?: _uiState.value.activeCartridge
+      ?: return null
+    val slug = capsule.command
+      .lowercase()
+      .replace(Regex("[^a-z0-9]+"), "_")
+      .trim('_')
+      .take(24)
+      .ifEmpty { "comando" }
+    val virtualPath = "/root/cmd_${slug}.sh"
+    val scriptBody = "#!/bin/sh\n# Guardado desde Cápsula Kernelia\n${capsule.command}\n"
+    repository.writeFile(target, virtualPath, scriptBody)
+    refreshCartridges()
+    return virtualPath
   }
 
   fun toggleCtrl() {
@@ -1008,12 +1461,19 @@ class KerneliaViewModel @JvmOverloads constructor(
   fun clearTerminal() {
     val tab = activeTab()
     tab.emulator.clear()
+    tab.capsules.clear()
+    tab.activeCapsuleId = null
+    tab.activeCapsuleSettleJob?.cancel()
     publishActiveTerminal()
   }
 
   private fun stopTabSession(tab: ManagedTerminalTab) {
     tab.readerJob?.cancel()
     tab.readerJob = null
+    tab.xrayPollJob?.cancel()
+    tab.xrayPollJob = null
+    tab.activeCapsuleSettleJob?.cancel()
+    tab.activeCapsuleSettleJob = null
     tab.ptySession?.close()
     tab.ptySession = null
     tab.isRunning = false
@@ -1421,6 +1881,207 @@ class KerneliaViewModel @JvmOverloads constructor(
     _uiState.update { it.copy(cowChanges = it.cowChanges.copy(isOpen = false)) }
   }
 
+  // --- Fase 8: Entorno Gráfico (Display / RFB-VNC) ---
+
+  fun refreshDisplayReadiness(cartridge: CartridgeInfo? = _uiState.value.activeCartridge) {
+    val active = cartridge ?: return
+    viewModelScope.launch(Dispatchers.IO) {
+      val ecosystem = repository.detectPackageEcosystem(active)
+      val vnc = repository.findFirstVirtualBinary(
+        active,
+        listOf("/usr/bin/Xvnc", "/usr/bin/Xtigervnc", "/usr/bin/x11vnc", "/usr/bin/wayvnc"),
+      )
+      val wm = repository.findFirstVirtualBinary(
+        active,
+        listOf("/usr/bin/fluxbox", "/usr/bin/openbox", "/usr/bin/xfce4-session", "/usr/bin/jwm"),
+      )
+      val xterm = repository.findFirstVirtualBinary(
+        active,
+        listOf("/usr/bin/xterm", "/usr/bin/xclock", "/usr/bin/xfce4-terminal"),
+      )
+      val readiness = CartridgeDisplayReadiness(
+        vncServerPath = vnc,
+        windowManagerPath = wm,
+        xtermPath = xterm,
+        plan = buildDisplayBootstrapPlan(ecosystem),
+      )
+      _uiState.update { it.copy(display = it.display.copy(readiness = readiness)) }
+    }
+  }
+
+  fun updateDisplayConnectionConfig(host: String, port: Int, password: String) {
+    _uiState.update {
+      it.copy(
+        display = it.display.copy(
+          host = host.trim(),
+          port = port.coerceIn(1, 65535),
+          password = password,
+        )
+      )
+    }
+  }
+
+  fun toggleDisplayRightClick() {
+    _uiState.update {
+      it.copy(display = it.display.copy(rightClickArmed = !it.display.rightClickArmed))
+    }
+  }
+
+  fun connectDisplay(
+    host: String = _uiState.value.display.host,
+    port: Int = _uiState.value.display.port,
+    password: String = _uiState.value.display.password,
+  ) {
+    val cleanHost = host.trim().ifEmpty { "127.0.0.1" }
+    val safePort = port.coerceIn(1, 65535)
+    disconnectDisplay()
+    _uiState.update {
+      it.copy(
+        display = it.display.copy(
+          host = cleanHost,
+          port = safePort,
+          password = password,
+          status = DisplayConnectionStatus.CONNECTING,
+          errorMessage = null,
+          statusNote = "Conectando a $cleanHost:$safePort...",
+        )
+      )
+    }
+
+    val client = RfbClient(
+      onFramebufferUpdate = { w, h, pixels, deltaBytes ->
+        displayFramebufferPixels = pixels
+        _uiState.update { state ->
+          state.copy(
+            display = state.display.copy(
+              status = DisplayConnectionStatus.CONNECTED,
+              width = w,
+              height = h,
+              framebufferRevision = state.display.framebufferRevision + 1L,
+              bytesReceived = state.display.bytesReceived + deltaBytes,
+              errorMessage = null,
+            )
+          )
+        }
+      },
+      onDisconnected = { reason ->
+        _uiState.update { state ->
+          if (state.display.status == DisplayConnectionStatus.DISCONNECTED) {
+            state
+          } else {
+            state.copy(
+              display = state.display.copy(
+                status = if (reason != null) DisplayConnectionStatus.ERROR else DisplayConnectionStatus.DISCONNECTED,
+                errorMessage = reason,
+                statusNote = reason ?: "Sesión gráfica cerrada",
+              )
+            )
+          }
+        }
+      },
+    )
+    rfbClient = client
+
+    displayReadJob = viewModelScope.launch(Dispatchers.IO) {
+      val connResult = runCatching { client.connect(cleanHost, safePort, password) }
+      connResult.onSuccess { info ->
+        _uiState.update { state ->
+          state.copy(
+            display = state.display.copy(
+              status = DisplayConnectionStatus.CONNECTED,
+              desktopName = info.desktopName,
+              width = info.width,
+              height = info.height,
+              errorMessage = null,
+              statusNote = "Conectado a ${info.desktopName} (${info.width}×${info.height})",
+            )
+          )
+        }
+        client.runReadLoop()
+      }.onFailure { err ->
+        client.close()
+        _uiState.update { state ->
+          state.copy(
+            display = state.display.copy(
+              status = DisplayConnectionStatus.ERROR,
+              errorMessage = err.message ?: "No se pudo conectar al servidor VNC/Xvnc",
+              statusNote = null,
+            )
+          )
+        }
+      }
+    }
+  }
+
+  fun disconnectDisplay() {
+    displayReadJob?.cancel()
+    displayReadJob = null
+    rfbClient?.close()
+    rfbClient = null
+    _uiState.update {
+      it.copy(
+        display = it.display.copy(
+          status = DisplayConnectionStatus.DISCONNECTED,
+          errorMessage = null,
+          statusNote = "Desconectado",
+        )
+      )
+    }
+  }
+
+  fun sendDisplayPointer(buttonMask: Int, x: Int, y: Int) {
+    val client = rfbClient ?: return
+    val useRight = _uiState.value.display.rightClickArmed && (buttonMask and 0x01) != 0
+    val effectiveMask = if (useRight) (buttonMask and 0x01.inv()) or 0x04 else buttonMask
+    viewModelScope.launch(displayInputDispatcher) {
+      client.sendPointerEvent(effectiveMask, x, y)
+    }
+    if (useRight && (buttonMask and 0x01) == 0) {
+      _uiState.update { it.copy(display = it.display.copy(rightClickArmed = false)) }
+    }
+  }
+
+  fun sendDisplayKeySym(keySym: Int, ctrlModified: Boolean = false) {
+    val client = rfbClient ?: return
+    viewModelScope.launch(displayInputDispatcher) {
+      if (ctrlModified) client.sendKeyEvent(true, RfbKeySyms.XK_CONTROL_L)
+      client.sendKeyEvent(true, keySym)
+      client.sendKeyEvent(false, keySym)
+      if (ctrlModified) client.sendKeyEvent(false, RfbKeySyms.XK_CONTROL_L)
+    }
+  }
+
+  fun sendDisplayText(raw: String) {
+    val client = rfbClient ?: return
+    if (raw.isEmpty()) return
+    viewModelScope.launch(displayInputDispatcher) {
+      for (ch in raw) {
+        val sym = RfbKeySyms.charToKeySym(ch)
+        client.sendKeyEvent(true, sym)
+        client.sendKeyEvent(false, sym)
+      }
+    }
+  }
+
+  fun launchCartridgeXvncAndConnect(cartridge: CartridgeInfo? = _uiState.value.activeCartridge) {
+    val target = cartridge ?: return
+    val plan = buildDisplayBootstrapPlan(repository.detectPackageEcosystem(target))
+    runCommandInTerminal(target, plan.launchCommand)
+    _uiState.update {
+      it.copy(
+        display = it.display.copy(
+          status = DisplayConnectionStatus.CONNECTING,
+          statusNote = "Lanzando Xvnc :1 en ${target.id}...",
+          errorMessage = null,
+        )
+      )
+    }
+    viewModelScope.launch {
+      delay(1500)
+      connectDisplay(host = "127.0.0.1", port = 5901, password = _uiState.value.display.password)
+    }
+  }
+
   // --- Diagnostics ---
 
   fun runDiagnostics() {
@@ -1438,6 +2099,7 @@ class KerneliaViewModel @JvmOverloads constructor(
 
   override fun onCleared() {
     super.onCleared()
+    rfbClient?.close()
     terminalTabs.forEach { stopTabSession(it) }
   }
 

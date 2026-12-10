@@ -49,15 +49,21 @@ Pruebas empíricas realizadas en hardware real (**RedMagic 8S Pro / `nubia NX729
 │       │   └── DeviceDiagnostics.kt # Suite de pruebas de syscalls, memoria y Alpine PT_INTERP
 │       ├── terminal/
 │       │   └── Vt100Emulator.kt     # Emulador ANSI/VT100 + alt-screen + 256 colores + UTF-8
+│       ├── display/
+│       │   ├── DisplayModels.kt     # Planes Xvnc/fluxbox/xterm por distro y mapeo KeySym
+│       │   └── RfbClient.kt         # Cliente binario RFB 3.8 / VNC (SEC_NONE, DES, Raw/CopyRect)
 │       └── ui/screens/
 │           ├── CartridgesScreen.kt  # Tarjeta Alpine ARM64, gestión de cartuchos, clones COW e import rootfs
 │           ├── PackagesDialog.kt    # Centro de paquetes multi-ecosistema (apk / apt / pacman)
-│           ├── TerminalScreen.kt    # Terminal directa en pantalla con copiar/pegar y barra CTRL/ALT/flechas
+│           ├── TerminalScreen.kt    # Terminal directa, Split Dual-Cartucho, Cápsulas y Rayos-X
+│           ├── DisplayScreen.kt     # Visor gráfico RFB 3.8 + lanzador Xvnc/fluxbox multi-distro
 │           ├── FilesScreen.kt       # Explorador COW, editor copy-up y ejecución ELF64 con kexec
 │           └── DiagnosticsScreen.kt # Inspección hardware/SELinux/syscalls y botón "Copiar reporte"
 ├── docs/
-│   ├── ARQUITECTURA_Y_PROGRESO.md   # Documentación técnica detallada para continuar en nuevas sesiones
-│   └── FASE7_GLIBC_PARCHEADA.md     # Arquitectura multi-distro Debian/Ubuntu/Arch/Fedora sobre glibc
+│   ├── ARQUITECTURA_Y_PROGRESO.md      # Documentación técnica detallada para continuar en nuevas sesiones
+│   ├── FASE7_GLIBC_PARCHEADA.md        # Arquitectura multi-distro Debian/Ubuntu/Arch/Fedora sobre glibc
+│   ├── FASE8_DISPLAY_GRAFICO.md        # Virtualización AF_UNIX, cliente RFB 3.8 y pestaña Display
+│   └── MODERNIZACION_UI_TERMINAL.md    # Conceptos inéditos UI Terminal, Olas 1/2/3 y handoff
 ├── scripts/
 │   ├── build-glibc-arm64.sh         # Compilación cruzada GNU AArch64 para libkpatch_glibc.so
 │   └── parches/glibc/               # Interceptor COW en proceso para glibc (kernelia_glibc_cow.c)
@@ -106,7 +112,9 @@ El APK generado queda en `app/build/outputs/apk/debug/app-debug.apk`.
 4. **Fase 4 — Soporte `PT_INTERP` (`ld-musl-aarch64.so.1`) e instalador Alpine ARM64** ✅ Verificada en hardware (`KERNELIA_ALPINE_PT_INTERP_OK`).
 5. **Fase 5 — Virtualización VFS COW en tiempo real + encadenamiento de subprocesos `execve` (`kexec_vfs.c`)** ✅ Verificada en hardware (`3.21.10 | apk-tools 2.14.13 | KERNELIA_ALPINE_PT_INTERP_OK`).
 6. **Fase 6 — Repositorios de paquetes (`apk` / `pacman` / `apt`) sobre capas COW** ✅ Completada: centro de paquetes por pestañas (**Instalados**, **Catálogo**, **Repositorios**), lector `APKINDEX.*.tar.gz`, seguimiento `/etc/apk/world`, perfiles rápidos, selector de *mirrors* y canales, detección multi-ecosistema y suite automatizada.
-7. **Fase 7 — Capa `glibc` parcheada (`libc.so.6` / `ld-linux-aarch64`) y compatibilidad multi-distro sin `chroot`** 🟡 En desarrollo: `virtual_chroot`, `/proc/mounts` + `mountinfo` sintéticos, `mknodat` virtual y blindaje `openat2`/`fchown*` en `kexec_vfs.c`; interceptor COW completo en `kernelia_glibc_cow.c`; aislamiento automático **`distro-cow`** para rootfs **`.tar.xz`**, resolución **`usr-merge`**, shells `bash`/`dash`/`sh`, perfiles/caché multi-distro (`apk`/`apt`/`pacman`), locales `C.UTF-8` y *sandbox* APT / `nsswitch.conf` en [`docs/FASE7_GLIBC_PARCHEADA.md`](docs/FASE7_GLIBC_PARCHEADA.md). Pendiente validación empírica en dispositivo con rootfs Debian/Ubuntu/Arch ARM64.
-8. **Fase 8 — Soporte gráfico opcional (Wayland / Xwayland / Termux-X11)** 🔜 Futuro.
+7. **Modernización UI Terminal (Olas 1, 2 y 3 ✅)** ✅ Completadas en JVM y NDK: Pulso COW en vivo, Puck Táctil 360°, Barra Camaleónica (`Auto`/`TUI`/`Nav`/`Símbolos`/`Cartucho`), Paleta Contextual de Cartucho, **Cápsulas Semánticas Zero-Hook** con diff COW por comando, **Rayos-X `ptrace`** en vivo desde `kexec_vfs.c` y **Split Dual-Cartucho + Broadcast Diff** (`>= 600.dp` / apilado móvil) en [`docs/MODERNIZACION_UI_TERMINAL.md`](docs/MODERNIZACION_UI_TERMINAL.md).
+8. **Fase 7 — Capa `glibc` parcheada (`libc.so.6` / `ld-linux-aarch64`) y compatibilidad multi-distro sin `chroot`** 🟡 Implementada (pendiente validación hardware): `virtual_chroot`, `/proc/mounts` + `mountinfo` sintéticos, `mknodat` virtual y blindaje `openat2`/`fchown*` en `kexec_vfs.c`; interceptor COW en `kernelia_glibc_cow.c`; aislamiento **`distro-cow`** y `usr-merge` en [`docs/FASE7_GLIBC_PARCHEADA.md`](docs/FASE7_GLIBC_PARCHEADA.md).
+9. **Fase 8 — Entorno gráfico integrado (`Display` + `AF_UNIX` + RFB 3.8)** 🟡 Implementada en NDK y Kotlin/Compose (pendiente validación en hardware Android 15): virtualización `AF_UNIX` (`bind`/`connect` + hash FNV-1a a `KERNELIA_SOCK_DIR`), cliente binario **`RfbClient.kt`** (Raw/CopyRect/DesktopSize + VNC DES), bootstrap multi-distro `Xvnc`/`fluxbox`/`xterm` y pestaña **`Display`** en [`docs/FASE8_DISPLAY_GRAFICO.md`](docs/FASE8_DISPLAY_GRAFICO.md).
+10. **Fase 9 — Puente nativo Wayland `wl_shm` + audio PipeWire/PulseAudio** 🔜 Futuro.
 
-Para más detalles técnicos de cada capa y la hoja de ruta extendida, consulta [`docs/ARQUITECTURA_Y_PROGRESO.md`](docs/ARQUITECTURA_Y_PROGRESO.md) y [`docs/FASE7_GLIBC_PARCHEADA.md`](docs/FASE7_GLIBC_PARCHEADA.md).
+Para más detalles técnicos de cada capa y la hoja de ruta extendida, consulta [`docs/ARQUITECTURA_Y_PROGRESO.md`](docs/ARQUITECTURA_Y_PROGRESO.md), [`docs/MODERNIZACION_UI_TERMINAL.md`](docs/MODERNIZACION_UI_TERMINAL.md), [`docs/FASE7_GLIBC_PARCHEADA.md`](docs/FASE7_GLIBC_PARCHEADA.md) y [`docs/FASE8_DISPLAY_GRAFICO.md`](docs/FASE8_DISPLAY_GRAFICO.md).

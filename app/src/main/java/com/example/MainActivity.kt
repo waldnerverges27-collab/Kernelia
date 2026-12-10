@@ -10,16 +10,19 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.calculateEndPadding
 import androidx.compose.foundation.layout.calculateStartPadding
+import androidx.compose.foundation.layout.exclude
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BugReport
+import androidx.compose.material.icons.filled.DesktopWindows
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.outlined.BugReport
+import androidx.compose.material.icons.outlined.DesktopWindows
 import androidx.compose.material.icons.outlined.FolderOpen
 import androidx.compose.material.icons.outlined.Layers
 import androidx.compose.material.icons.outlined.Terminal
@@ -48,6 +51,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.screens.CartridgesScreen
 import com.example.ui.screens.CowChangesDialog
 import com.example.ui.screens.DiagnosticsScreen
+import com.example.ui.screens.DisplayScreen
 import com.example.ui.screens.FilesScreen
 import com.example.ui.screens.PackagesDialog
 import com.example.ui.screens.TerminalScreen
@@ -61,6 +65,7 @@ enum class KerneliaTab(
 ) {
   CARTRIDGES(R.string.nav_cartuchos, Icons.Filled.Layers, Icons.Outlined.Layers, "nav_cartuchos"),
   TERMINAL(R.string.nav_terminal, Icons.Filled.Terminal, Icons.Outlined.Terminal, "nav_terminal"),
+  DISPLAY(R.string.nav_display, Icons.Filled.DesktopWindows, Icons.Outlined.DesktopWindows, "nav_display"),
   FILES(R.string.nav_archivos, Icons.Filled.FolderOpen, Icons.Outlined.FolderOpen, "nav_archivos"),
   DIAGNOSTICS(R.string.nav_diagnostico, Icons.Filled.BugReport, Icons.Outlined.BugReport, "nav_diagnostico"),
 }
@@ -90,12 +95,18 @@ fun KerneliaApp(
 
   BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
     val useRail = maxWidth >= 600.dp
+    val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
+    val imeBottomDp = with(density) { WindowInsets.ime.getBottom(density).toDp() }
+    val imeVisible = imeBottomDp > 80.dp
+    val hideBottomBarForIme = !useRail && imeVisible &&
+      (currentTab == KerneliaTab.TERMINAL || currentTab == KerneliaTab.DISPLAY)
 
     Scaffold(
       containerColor = MaterialTheme.colorScheme.background,
-      contentWindowInsets = WindowInsets.safeDrawing,
+      contentWindowInsets = WindowInsets.safeDrawing.exclude(WindowInsets.ime),
       bottomBar = {
-        if (!useRail) {
+        if (!useRail && !hideBottomBarForIme) {
           NavigationBar {
             KerneliaTab.entries.forEach { tab ->
               val selected = currentTab == tab
@@ -105,6 +116,8 @@ fun KerneliaApp(
                   currentTab = tab
                   if (tab == KerneliaTab.CARTRIDGES || tab == KerneliaTab.FILES) {
                     viewModel.refreshCartridges()
+                  } else if (tab == KerneliaTab.DISPLAY) {
+                    viewModel.refreshDisplayReadiness()
                   }
                 },
                 icon = {
@@ -121,9 +134,6 @@ fun KerneliaApp(
         }
       },
     ) { innerPadding ->
-      val density = LocalDensity.current
-      val layoutDirection = LocalLayoutDirection.current
-      val imeBottomDp = with(density) { WindowInsets.ime.getBottom(density).toDp() }
       val effectiveBottom = maxOf(innerPadding.calculateBottomPadding(), imeBottomDp)
 
       Row(
@@ -146,6 +156,8 @@ fun KerneliaApp(
                   currentTab = tab
                   if (tab == KerneliaTab.CARTRIDGES || tab == KerneliaTab.FILES) {
                     viewModel.refreshCartridges()
+                  } else if (tab == KerneliaTab.DISPLAY) {
+                    viewModel.refreshDisplayReadiness()
                   }
                 },
                 icon = {
@@ -216,6 +228,19 @@ fun KerneliaApp(
             onClear = { viewModel.clearTerminal() },
             onOpenPackages = { viewModel.openPackages() },
             onOpenDiagnostics = { currentTab = KerneliaTab.DIAGNOSTICS },
+            onInspectCowChanges = {
+              uiState.activeCartridge?.let { viewModel.openCowChanges(it) }
+            },
+            onToggleViewMode = { viewModel.toggleTerminalViewMode() },
+            onToggleXRay = { viewModel.toggleTerminalXRay() },
+            onSaveCapsuleAsScript = { capsule -> viewModel.saveCapsuleAsScript(capsule) },
+            cartridges = uiState.cartridges,
+            onToggleSplit = { viewModel.toggleSplitTerminal() },
+            onToggleBroadcast = { viewModel.toggleBroadcastInput() },
+            onSetSplitFocusSecondary = { viewModel.setSplitFocusSecondary(it) },
+            onSelectSecondaryCartridge = { viewModel.selectSecondaryCartridge(it) },
+            onResizeSecondary = { cols, rows -> viewModel.resizeSecondaryTerminal(cols, rows) },
+            isImeVisible = imeVisible,
             modifier = Modifier.weight(1f),
           )
 
@@ -237,6 +262,25 @@ fun KerneliaApp(
             onCreateEntry = { name, isDir -> viewModel.createEntry(name, isDir) },
             onDeleteEntry = { viewModel.deleteFileEntry(it) },
             onImportUri = { uri -> viewModel.importHostUri(uri) },
+            modifier = Modifier.weight(1f),
+          )
+
+          KerneliaTab.DISPLAY -> DisplayScreen(
+            activeCartridge = uiState.activeCartridge,
+            displayState = uiState.display,
+            framebufferPixels = viewModel.displayFramebufferPixels,
+            onConnect = { host, port, pass -> viewModel.connectDisplay(host, port, pass) },
+            onDisconnect = { viewModel.disconnectDisplay() },
+            onRefreshReadiness = { viewModel.refreshDisplayReadiness() },
+            onInstallDesktopPackages = { title, command, eco ->
+              currentTab = KerneliaTab.TERMINAL
+              viewModel.runPackageOperation(uiState.activeCartridge, title, command, eco)
+            },
+            onLaunchXvncAndConnect = { viewModel.launchCartridgeXvncAndConnect() },
+            onToggleRightClick = { viewModel.toggleDisplayRightClick() },
+            onPointerEvent = { mask, x, y -> viewModel.sendDisplayPointer(mask, x, y) },
+            onKeySym = { sym, ctrl -> viewModel.sendDisplayKeySym(sym, ctrl) },
+            onSendText = { txt -> viewModel.sendDisplayText(txt) },
             modifier = Modifier.weight(1f),
           )
 

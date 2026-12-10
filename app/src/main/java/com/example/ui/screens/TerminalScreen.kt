@@ -2,62 +2,42 @@ package com.example.ui.screens
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.BugReport
-import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.ClearAll
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.ContentPaste
-import androidx.compose.material.icons.filled.Inventory2
-import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.Palette
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -72,7 +52,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalDensity
@@ -88,8 +67,9 @@ import androidx.compose.ui.unit.sp
 import com.example.TerminalUiState
 import com.example.cartridge.CartridgeInfo
 import com.example.cartridge.PackageEcosystem
-import com.example.terminal.PackageTaskStatus
 import com.example.terminal.TerminalColorTheme
+import com.example.terminal.TerminalCommandCapsule
+import com.example.terminal.TerminalViewMode
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -118,6 +98,17 @@ fun TerminalScreen(
   onTogglePackageRawLog: () -> Unit = {},
   onCancelPackageTask: () -> Unit = {},
   onDismissPackageTask: () -> Unit = {},
+  onInspectCowChanges: () -> Unit = {},
+  onToggleViewMode: () -> Unit = {},
+  onToggleXRay: () -> Unit = {},
+  onSaveCapsuleAsScript: (TerminalCommandCapsule) -> String? = { null },
+  cartridges: List<CartridgeInfo> = emptyList(),
+  onToggleSplit: () -> Unit = {},
+  onToggleBroadcast: () -> Unit = {},
+  onSetSplitFocusSecondary: (Boolean) -> Unit = {},
+  onSelectSecondaryCartridge: (CartridgeInfo) -> Unit = {},
+  onResizeSecondary: (Int, Int) -> Unit = { _, _ -> },
+  isImeVisible: Boolean = false,
 ) {
   val clipboardManager = LocalClipboardManager.current
   val keyboardController = LocalSoftwareKeyboardController.current
@@ -128,9 +119,16 @@ fun TerminalScreen(
   var resetInputCounter by remember { mutableIntStateOf(0) }
   var isInputFocused by remember { mutableStateOf(false) }
   var feedbackToast by remember { mutableStateOf<String?>(null) }
-  var showThemeMenu by remember { mutableStateOf(false) }
+  var trackpadEnabled by remember { mutableStateOf(false) }
+  var showCommandPalette by remember { mutableStateOf(false) }
+  var zenFocusEnabled by remember { mutableStateOf(false) }
+  var splitSideBySideOverride by remember { mutableStateOf<Boolean?>(null) }
+  var isWideViewport by remember { mutableStateOf(false) }
+  var puckAnchorTopOverride by remember { mutableStateOf<Boolean?>(null) }
 
-  val theme = terminalState.terminalThemeOrDefault()
+  val isCompactChrome = isImeVisible || zenFocusEnabled
+
+  val theme = terminalState.theme
 
   fun showTransientToast(msg: String) {
     feedbackToast = msg
@@ -206,205 +204,102 @@ fun TerminalScreen(
   }
 
   Column(
-    modifier = modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp),
-    verticalArrangement = Arrangement.spacedBy(8.dp),
+    modifier = modifier
+      .fillMaxSize()
+      .padding(
+        horizontal = if (isCompactChrome) 6.dp else 10.dp,
+        vertical = if (isCompactChrome) 4.dp else 6.dp,
+      ),
+    verticalArrangement = Arrangement.spacedBy(if (isCompactChrome) 4.dp else 6.dp),
   ) {
-    // Session Tabs Strip (Multi-PTY concurrency)
-    Row(
-      modifier = Modifier
-        .fillMaxWidth()
-        .horizontalScroll(rememberScrollState()),
-      horizontalArrangement = Arrangement.spacedBy(6.dp),
-      verticalAlignment = Alignment.CenterVertically,
+    AnimatedVisibility(
+      visible = !zenFocusEnabled,
+      enter = fadeIn() + expandVertically(),
+      exit = fadeOut() + shrinkVertically(),
     ) {
-      terminalState.sessions.forEach { tab ->
-        val selected = tab.sessionId == terminalState.activeSessionId
-        Row(
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-          FilterChip(
-            selected = selected,
-            onClick = { onSelectTab(tab.sessionId) },
-            leadingIcon = {
-              Box(
-                modifier = Modifier
-                  .size(8.dp)
-                  .clip(CircleShape)
-                  .background(
-                    if (tab.isRunning) theme.accent else MaterialTheme.colorScheme.outline
-                  )
-              )
-            },
-            label = { Text(tab.title, style = MaterialTheme.typography.labelSmall) },
-            modifier = Modifier.heightIn(min = 48.dp).testTag("terminal_tab_${tab.sessionId}"),
-          )
-          if (selected && terminalState.sessions.size > 1) {
-            IconButton(
-              onClick = { onCloseTab(tab.sessionId) },
-              modifier = Modifier.testTag("terminal_close_tab_${tab.sessionId}"),
-            ) {
-              Icon(
-                Icons.Filled.Close,
-                contentDescription = "Cerrar sesión ${tab.title}",
-                modifier = Modifier.size(18.dp),
-              )
-            }
+      TerminalUnifiedTopBar(
+        activeCartridge = activeCartridge,
+        terminalState = terminalState,
+        theme = theme,
+        isInputFocused = isInputFocused,
+        isImeVisible = isImeVisible,
+        trackpadEnabled = trackpadEnabled,
+        zenFocusEnabled = zenFocusEnabled,
+        onStartOrRestart = {
+          onStartTerminal()
+          focusTerminalKeyboard(showIme = true)
+        },
+        onToggleKeyboard = {
+          if (isImeVisible) {
+            keyboardController?.hide()
+          } else {
+            focusTerminalKeyboard(showIme = true)
           }
-        }
-      }
-      AssistChip(
-        onClick = {
+        },
+        onSelectTab = onSelectTab,
+        onCloseTab = onCloseTab,
+        onNewTab = {
           onNewTab()
           focusTerminalKeyboard(showIme = true)
         },
-        leadingIcon = {
-          Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+        onInspectCowChanges = onInspectCowChanges,
+        onOpenPackages = onOpenPackages,
+        onToggleSplit = onToggleSplit,
+        onToggleTrackpad = { trackpadEnabled = !trackpadEnabled },
+        onOpenCommandPalette = { showCommandPalette = true },
+        onToggleViewMode = onToggleViewMode,
+        onToggleXRay = onToggleXRay,
+        onToggleZenFocus = { zenFocusEnabled = !zenFocusEnabled },
+        onToggleShell = onToggleShell,
+        onSelectTheme = { candidate ->
+          onSelectTheme(candidate)
+          showTransientToast("Tema: ${candidate.label}")
         },
-        label = { Text("Nueva", style = MaterialTheme.typography.labelSmall) },
-        modifier = Modifier.heightIn(min = 48.dp).testTag("terminal_new_tab_button"),
+        onClear = onClear,
+        onOpenDiagnostics = onOpenDiagnostics,
       )
     }
 
-    // Modern Top Session Bar
-    Surface(
-      shape = RoundedCornerShape(16.dp),
-      color = MaterialTheme.colorScheme.surfaceContainer,
-      border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
-      tonalElevation = 3.dp,
-      modifier = Modifier.fillMaxWidth(),
+    AnimatedVisibility(
+      visible = zenFocusEnabled,
+      enter = fadeIn() + expandVertically(),
+      exit = fadeOut() + shrinkVertically(),
     ) {
-      Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
+      Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = theme.headerBg.copy(alpha = 0.92f),
+        border = BorderStroke(1.dp, theme.accent.copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth().testTag("terminal_zen_bar"),
       ) {
-        Column(modifier = Modifier.weight(1f)) {
-          val distroTag = activeCartridge?.distroSummary?.takeIf { it.isNotBlank() }
+        Row(
+          modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 4.dp),
+          horizontalArrangement = Arrangement.SpaceBetween,
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
           Text(
-            text = distroTag ?: activeCartridge?.name ?: "Sin cartucho",
-            style = MaterialTheme.typography.titleSmall,
-            fontWeight = FontWeight.SemiBold,
+            text = "${activeCartridge?.distroSummary?.takeIf { it.isNotBlank() } ?: activeCartridge?.name ?: "Kernelia"} · ${terminalState.snapshot.cols}×${terminalState.snapshot.rows}",
+            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
+            color = theme.defaultFg.copy(alpha = 0.85f),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
           )
-          val dims = "${terminalState.snapshot.cols}×${terminalState.snapshot.rows}"
-          val fontLabel = "${terminalState.fontSizeSp}sp"
-          val statusLabel = when {
-            terminalState.isStarting -> "Iniciando shell ($dims)..."
-            terminalState.isRunning && isInputFocused -> "${terminalState.mode?.label ?: "Conectado"} · $dims · $fontLabel · Teclado"
-            terminalState.isRunning -> "${terminalState.mode?.label ?: "Conectado"} · $dims · $fontLabel"
-            terminalState.errorReason != null -> "Error de lanzamiento"
-            else -> "Detenida · $dims · $fontLabel"
-          }
-          Text(
-            text = statusLabel,
-            style = MaterialTheme.typography.labelSmall,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            color = when {
-              terminalState.isRunning -> theme.accent
-              terminalState.errorReason != null -> MaterialTheme.colorScheme.error
-              else -> MaterialTheme.colorScheme.onSurfaceVariant
-            },
-          )
-        }
-
-        Row(verticalAlignment = Alignment.CenterVertically) {
-          Box {
-            IconButton(
-              onClick = { showThemeMenu = true },
-              modifier = Modifier.testTag("terminal_theme_button"),
-            ) {
-              Icon(
-                Icons.Filled.Palette,
-                contentDescription = "Cambiar tema de terminal",
-                tint = theme.accent,
-              )
-            }
-            DropdownMenu(
-              expanded = showThemeMenu,
-              onDismissRequest = { showThemeMenu = false },
-            ) {
-              TerminalColorTheme.entries.forEach { candidate ->
-                DropdownMenuItem(
-                  text = { Text(candidate.label) },
-                  leadingIcon = {
-                    Box(
-                      modifier = Modifier
-                        .size(16.dp)
-                        .clip(CircleShape)
-                        .background(candidate.accent)
-                        .border(1.dp, candidate.bgTop, CircleShape)
-                    )
-                  },
-                  trailingIcon = {
-                    if (candidate == theme) {
-                      Icon(Icons.Filled.Check, contentDescription = null, tint = candidate.accent)
-                    }
-                  },
-                  onClick = {
-                    showThemeMenu = false
-                    onSelectTheme(candidate)
-                    showTransientToast("Tema: ${candidate.label}")
-                  },
-                  modifier = Modifier.testTag("terminal_theme_${candidate.id}"),
-                )
-              }
-            }
-          }
-
-          IconButton(
-            onClick = { focusTerminalKeyboard(showIme = true) },
-            modifier = Modifier.testTag("terminal_keyboard_button"),
+          OutlinedButton(
+            onClick = { zenFocusEnabled = false },
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.heightIn(min = 34.dp).testTag("terminal_zen_focus_exit"),
           ) {
             Icon(
-              Icons.Filled.Keyboard,
-              contentDescription = "Abrir teclado",
-              tint = if (isInputFocused) {
-                theme.accent
-              } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-              },
+              Icons.Filled.CloseFullscreen,
+              contentDescription = "Salir de Modo Enfoque",
+              tint = theme.accent,
+              modifier = Modifier.size(14.dp),
             )
-          }
-          IconButton(
-            onClick = onOpenPackages,
-            modifier = Modifier.testTag("terminal_packages_button"),
-          ) {
-            Icon(
-              Icons.Filled.Inventory2,
-              contentDescription = "Gestionar paquetes",
-              tint = MaterialTheme.colorScheme.secondary,
-            )
-          }
-          IconButton(
-            onClick = onClear,
-            modifier = Modifier.testTag("terminal_clear_button"),
-          ) {
-            Icon(Icons.Filled.ClearAll, contentDescription = "Limpiar terminal")
-          }
-          IconButton(
-            onClick = onOpenDiagnostics,
-            modifier = Modifier.testTag("terminal_diag_shortcut"),
-          ) {
-            Icon(
-              Icons.Filled.BugReport,
-              contentDescription = "Ver diagnóstico",
-              tint = MaterialTheme.colorScheme.secondary,
-            )
-          }
-          IconButton(
-            onClick = {
-              onStartTerminal()
-              focusTerminalKeyboard(showIme = true)
-            },
-            modifier = Modifier.testTag("terminal_restart_button"),
-          ) {
-            Icon(
-              if (terminalState.isRunning) Icons.Filled.Refresh else Icons.Filled.PlayArrow,
-              contentDescription = "Iniciar o reiniciar terminal",
-              tint = MaterialTheme.colorScheme.primary,
+            Text(
+              text = " Salir enfoque",
+              style = MaterialTheme.typography.labelSmall,
+              color = theme.accent,
             )
           }
         }
@@ -433,7 +328,7 @@ fun TerminalScreen(
       }
     }
 
-    // Modern Atmospheric VT100 Viewport + Console Window Chrome + Live Package Progress Overlay
+    // Modern Atmospheric VT100 Viewport + Kernelia COW Telemetry Header + Radial Trackpad Puck
     val viewportBorderColor by animateColorAsState(
       targetValue = if (isInputFocused && terminalState.isRunning) {
         theme.accent.copy(alpha = 0.7f)
@@ -456,51 +351,24 @@ fun TerminalScreen(
         .border(1.2.dp, viewportBorderColor, RoundedCornerShape(18.dp))
         .testTag("terminal_viewport"),
     ) {
-      // Sleek Window-Chrome Header inside Terminal Frame
-      Row(
-        modifier = Modifier
-          .fillMaxWidth()
-          .background(theme.headerBg)
-          .padding(horizontal = 12.dp, vertical = 7.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        Row(
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          val statusDotColor = when {
-            terminalState.isRunning -> theme.accent
-            terminalState.isStarting -> Color(0xFFFBBF24)
-            terminalState.errorReason != null -> Color(0xFFEF4444)
-            else -> theme.defaultFg.copy(alpha = 0.35f)
-          }
-          Box(Modifier.size(8.dp).clip(CircleShape).background(statusDotColor))
-          Box(Modifier.size(8.dp).clip(CircleShape).background(theme.defaultFg.copy(alpha = 0.2f)))
-          Box(Modifier.size(8.dp).clip(CircleShape).background(theme.defaultFg.copy(alpha = 0.14f)))
-          Spacer(Modifier.width(4.dp))
-          Text(
-            text = "${activeCartridge?.id ?: "kernelia"} · ${if (terminalState.preferBash) "bash" else "sh"}",
-            style = MaterialTheme.typography.labelSmall.copy(fontFamily = JetBrainsMonoFontFamily),
-            color = theme.defaultFg.copy(alpha = 0.85f),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-          )
-        }
-
-        Surface(
-          shape = RoundedCornerShape(6.dp),
-          color = theme.accent.copy(alpha = 0.14f),
-        ) {
-          Text(
-            text = theme.label,
-            style = MaterialTheme.typography.labelSmall,
-            color = theme.accent,
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-          )
-        }
+      AnimatedVisibility(visible = terminalState.xrayEnabled) {
+        TerminalXRayBar(terminalState = terminalState, theme = theme)
       }
-      HorizontalDivider(color = theme.borderUnfocused.copy(alpha = 0.8f))
+
+      val useSideBySideSplit = splitSideBySideOverride ?: isWideViewport
+      AnimatedVisibility(
+        visible = terminalState.splitEnabled && terminalState.secondaryPane != null && !terminalState.snapshot.isAltScreen
+      ) {
+        TerminalSplitControlsBar(
+          terminalState = terminalState,
+          cartridges = cartridges,
+          theme = theme,
+          isSideBySide = useSideBySideSplit,
+          onToggleOrientation = { splitSideBySideOverride = !useSideBySideSplit },
+          onToggleBroadcast = onToggleBroadcast,
+          onSelectSecondaryCartridge = onSelectSecondaryCartridge,
+        )
+      }
 
       val activeTask = terminalState.packageTask
 
@@ -518,8 +386,11 @@ fun TerminalScreen(
               }
             )
           }
-          .padding(10.dp),
+          .padding(if (isCompactChrome) 6.dp else 8.dp),
       ) {
+        LaunchedEffect(maxWidth) {
+          isWideViewport = maxWidth >= 600.dp
+        }
         val textMeasurer = rememberTextMeasurer()
         val fontSizeSp = terminalState.fontSizeSp.coerceIn(10, 18)
         val monoStyle = remember(fontSizeSp) {
@@ -546,7 +417,6 @@ fun TerminalScreen(
           }
         }
 
-        // Isolated IME & hardware keyboard input bridge so composing updates never recompose the viewport
         TerminalInputBridge(
           focusRequester = focusRequester,
           resetTrigger = resetInputCounter,
@@ -561,6 +431,34 @@ fun TerminalScreen(
           Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             CircularProgressIndicator(color = theme.accent)
           }
+        } else if (
+          terminalState.viewMode == TerminalViewMode.CAPSULES &&
+            !terminalState.snapshot.isAltScreen &&
+            !terminalState.splitEnabled
+        ) {
+          TerminalCapsulesView(
+            capsules = terminalState.capsules,
+            theme = theme,
+            fontSizeSp = fontSizeSp,
+            onRerunCommand = { cmd ->
+              sendToTerminal("$cmd\r")
+              focusTerminalKeyboard(showIme = true)
+            },
+            onCopyOutput = { capsule ->
+              val textToCopy = capsule.outputText.ifBlank { capsule.command }
+              clipboardManager.setText(AnnotatedString(textToCopy))
+              showTransientToast("Cápsula copiada")
+            },
+            onSaveAsScript = { capsule ->
+              val savedPath = onSaveCapsuleAsScript(capsule)
+              if (savedPath != null) {
+                showTransientToast("Guardado: $savedPath")
+              } else {
+                showTransientToast("Sin cartucho activo")
+              }
+            },
+            onInspectCowChanges = onInspectCowChanges,
+          )
         } else {
           val scrollbackRendered = remember(terminalState.snapshot.scrollbackRevision, theme) {
             if (terminalState.snapshot.scrollbackCount > 0) {
@@ -586,29 +484,131 @@ fun TerminalScreen(
             }
           }
 
-          Column(
-            modifier = Modifier
-              .fillMaxSize()
-              .verticalScroll(scrollState),
-          ) {
-            SelectionContainer {
-              Column(modifier = Modifier.fillMaxWidth()) {
-                if (terminalState.snapshot.scrollbackCount > 0) {
+          val secondaryPane = terminalState.secondaryPane
+          val showSplit = terminalState.splitEnabled &&
+            secondaryPane != null &&
+            !terminalState.snapshot.isAltScreen
+
+          if (showSplit && secondaryPane != null) {
+            val useSideBySide = splitSideBySideOverride ?: (maxWidth >= 600.dp)
+            val primaryFocused = !terminalState.splitFocusSecondary || terminalState.broadcastInput
+            val targetPrimaryWeight = when {
+              terminalState.broadcastInput -> 0.5f
+              terminalState.splitFocusSecondary -> 0.36f
+              else -> 0.64f
+            }
+            val animatedPrimaryWeight by animateFloatAsState(
+              targetValue = targetPrimaryWeight,
+              label = "split_primary_weight",
+            )
+            val primaryPaneContent: @Composable (Modifier) -> Unit = { paneModifier ->
+              Column(
+                modifier = paneModifier
+                  .clip(RoundedCornerShape(10.dp))
+                  .border(
+                    1.2.dp,
+                    if (primaryFocused) theme.accent.copy(alpha = 0.78f) else theme.borderUnfocused.copy(alpha = 0.85f),
+                    RoundedCornerShape(10.dp),
+                  )
+                  .pointerInput(Unit) {
+                    detectTapGestures(onTap = {
+                      onSetSplitFocusSecondary(false)
+                      focusTerminalKeyboard(showIme = true)
+                    })
+                  }
+                  .padding(6.dp)
+                  .verticalScroll(scrollState)
+                  .testTag("terminal_primary_pane"),
+              ) {
+                SelectionContainer {
+                  Column(modifier = Modifier.fillMaxWidth()) {
+                    if (terminalState.snapshot.scrollbackCount > 0) {
+                      Text(
+                        text = scrollbackRendered,
+                        style = monoStyle,
+                        color = theme.defaultFg,
+                        modifier = Modifier.fillMaxWidth(),
+                      )
+                    }
+                    Text(
+                      text = visibleRendered,
+                      style = monoStyle,
+                      color = theme.defaultFg,
+                      modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("terminal_output_text"),
+                    )
+                  }
+                }
+              }
+            }
+
+            if (useSideBySide) {
+              Row(
+                modifier = Modifier.fillMaxSize(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                primaryPaneContent(Modifier.weight(1f).fillMaxSize())
+                TerminalSecondaryPaneCard(
+                  pane = secondaryPane,
+                  theme = theme,
+                  fontSizeSp = fontSizeSp,
+                  isFocused = terminalState.splitFocusSecondary,
+                  isBroadcastActive = terminalState.broadcastInput,
+                  onFocusPane = {
+                    onSetSplitFocusSecondary(true)
+                    focusTerminalKeyboard(showIme = true)
+                  },
+                  onResizeSecondary = onResizeSecondary,
+                  modifier = Modifier.weight(1f).fillMaxSize(),
+                )
+              }
+            } else {
+              Column(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+              ) {
+                primaryPaneContent(Modifier.weight(animatedPrimaryWeight).fillMaxWidth())
+                TerminalSecondaryPaneCard(
+                  pane = secondaryPane,
+                  theme = theme,
+                  fontSizeSp = fontSizeSp,
+                  isFocused = terminalState.splitFocusSecondary,
+                  isBroadcastActive = terminalState.broadcastInput,
+                  onFocusPane = {
+                    onSetSplitFocusSecondary(true)
+                    focusTerminalKeyboard(showIme = true)
+                  },
+                  onResizeSecondary = onResizeSecondary,
+                  modifier = Modifier.weight((1f - animatedPrimaryWeight).coerceAtLeast(0.28f)).fillMaxWidth(),
+                )
+              }
+            }
+          } else {
+            Column(
+              modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(scrollState),
+            ) {
+              SelectionContainer {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                  if (terminalState.snapshot.scrollbackCount > 0) {
+                    Text(
+                      text = scrollbackRendered,
+                      style = monoStyle,
+                      color = theme.defaultFg,
+                      modifier = Modifier.fillMaxWidth(),
+                    )
+                  }
                   Text(
-                    text = scrollbackRendered,
+                    text = visibleRendered,
                     style = monoStyle,
                     color = theme.defaultFg,
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .testTag("terminal_output_text"),
                   )
                 }
-                Text(
-                  text = visibleRendered,
-                  style = monoStyle,
-                  color = theme.defaultFg,
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("terminal_output_text"),
-                )
               }
             }
           }
@@ -647,9 +647,33 @@ fun TerminalScreen(
               )
             }
           }
+
+          val puckAtTop = puckAnchorTopOverride ?: (isCompactChrome || showSplit)
+          val compactPuck = isCompactChrome || showSplit || maxHeight < 290.dp
+
+          androidx.compose.animation.AnimatedVisibility(
+            visible = trackpadEnabled && activeTask == null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+              .align(if (puckAtTop) Alignment.TopEnd else Alignment.BottomEnd)
+              .padding(
+                top = if (puckAtTop) 4.dp else 0.dp,
+                bottom = if (!puckAtTop && showScrollToBottom) 56.dp else 4.dp,
+                end = 4.dp,
+              ),
+          ) {
+            TerminalTrackpadPuck(
+              theme = theme,
+              applicationCursorKeys = terminalState.snapshot.applicationCursorKeys,
+              onSendSequence = ::sendToTerminal,
+              compact = compactPuck,
+              onToggleAnchorCorner = { puckAnchorTopOverride = !puckAtTop },
+              onClosePuck = { trackpadEnabled = false },
+            )
+          }
         }
 
-        // Compose Package Installer Visual Overlay (keeps raw technical output completely out of the terminal)
         androidx.compose.animation.AnimatedVisibility(
           visible = activeTask != null,
           enter = fadeIn(),
@@ -689,163 +713,48 @@ fun TerminalScreen(
       }
     }
 
-    // Quick Clipboard, Linux Commands & Special Keys Bar
-    Row(
-      modifier = Modifier
-        .fillMaxWidth()
-        .horizontalScroll(rememberScrollState()),
-      horizontalArrangement = Arrangement.spacedBy(6.dp),
-      verticalAlignment = Alignment.CenterVertically,
-    ) {
-      val runQuick: (String) -> Unit = { cmd ->
+    // Uncluttered Bottom Extra-Keys Bar + Contextual Menu
+    TerminalAdaptiveDeck(
+      terminalState = terminalState,
+      activeEcosystem = activeEcosystem,
+      theme = theme,
+      isImeVisible = isImeVisible,
+      onSend = ::sendToTerminal,
+      onRunQuick = { cmd ->
         sendToTerminal("$cmd\r")
         focusTerminalKeyboard(showIme = true)
-      }
-
-      OutlinedButton(
-        onClick = ::pasteFromClipboard,
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-        shape = RoundedCornerShape(10.dp),
-        modifier = Modifier.heightIn(min = 48.dp).testTag("terminal_paste_button"),
-      ) {
-        Icon(
-          Icons.Filled.ContentPaste,
-          contentDescription = "Pegar en la terminal",
-          modifier = Modifier.size(16.dp),
-        )
-        Spacer(Modifier.width(4.dp))
-        Text("Pegar", style = MaterialTheme.typography.labelSmall)
-      }
-
-      OutlinedButton(
-        onClick = ::copyAllTerminalText,
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-        shape = RoundedCornerShape(10.dp),
-        modifier = Modifier.heightIn(min = 48.dp).testTag("terminal_copy_button"),
-      ) {
-        Icon(
-          Icons.Filled.ContentCopy,
-          contentDescription = "Copiar contenido de la terminal",
-          modifier = Modifier.size(16.dp),
-        )
-        Spacer(Modifier.width(4.dp))
-        Text("Copiar", style = MaterialTheme.typography.labelSmall)
-      }
-
-      SpecialKeyChip("TAB") { sendToTerminal("\t") }
-      SpecialKeyChip("ESC") { sendToTerminal("\u001b") }
-      SpecialKeyChip("^C") { sendToTerminal("\u0003") }
-      SpecialKeyChip("^D") { sendToTerminal("\u0004") }
-      FilterChip(
-        selected = terminalState.ctrlArmed,
-        onClick = {
-          resetInputCounter++
-          onToggleCtrl()
-          focusTerminalKeyboard(showIme = true)
-        },
-        label = { Text("CTRL", style = MaterialTheme.typography.labelSmall) },
-        modifier = Modifier.heightIn(min = 48.dp),
-      )
-      FilterChip(
-        selected = terminalState.altArmed,
-        onClick = {
-          resetInputCounter++
-          onToggleAlt()
-          focusTerminalKeyboard(showIme = true)
-        },
-        label = { Text("ALT", style = MaterialTheme.typography.labelSmall) },
-        modifier = Modifier.heightIn(min = 48.dp),
-      )
-      val arrowPrefix = if (terminalState.snapshot.applicationCursorKeys) "\u001bO" else "\u001b["
-      SpecialKeyChip("↑") { sendToTerminal("${arrowPrefix}A") }
-      SpecialKeyChip("↓") { sendToTerminal("${arrowPrefix}B") }
-      SpecialKeyChip("←") { sendToTerminal("${arrowPrefix}D") }
-      SpecialKeyChip("→") { sendToTerminal("${arrowPrefix}C") }
-      SpecialKeyChip("HOME", Modifier.testTag("terminal_home_key")) { sendToTerminal("${arrowPrefix}H") }
-      SpecialKeyChip("END", Modifier.testTag("terminal_end_key")) { sendToTerminal("${arrowPrefix}F") }
-      SpecialKeyChip("PGUP", Modifier.testTag("terminal_pgup_key")) { sendToTerminal("\u001b[5~") }
-      SpecialKeyChip("PGDN", Modifier.testTag("terminal_pgdn_key")) { sendToTerminal("\u001b[6~") }
-      OutlinedButton(
-        onClick = onZoomOut,
-        enabled = terminalState.fontSizeSp > 10,
-        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-        shape = RoundedCornerShape(10.dp),
-        modifier = Modifier.heightIn(min = 48.dp).testTag("terminal_zoom_out_button"),
-      ) {
-        Text("A-", style = MaterialTheme.typography.labelSmall)
-      }
-      OutlinedButton(
-        onClick = onZoomIn,
-        enabled = terminalState.fontSizeSp < 18,
-        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-        shape = RoundedCornerShape(10.dp),
-        modifier = Modifier.heightIn(min = 48.dp).testTag("terminal_zoom_in_button"),
-      ) {
-        Text("A+", style = MaterialTheme.typography.labelSmall)
-      }
-      SpecialKeyChip("|") { sendToTerminal("|") }
-      SpecialKeyChip("/") { sendToTerminal("/") }
-      SpecialKeyChip("-") { sendToTerminal("-") }
-      SpecialKeyChip("~") { sendToTerminal("~") }
-      SpecialKeyChip(":") { sendToTerminal(":") }
-      SpecialKeyChip(">") { sendToTerminal(">") }
-      SpecialKeyChip("ls /") { runQuick("ls -la /") }
-      SpecialKeyChip("sistema") { runQuick("cat /etc/os-release 2>/dev/null; uname -a && id") }
-      if (terminalState.hasBashAvailable) {
-        FilterChip(
-          selected = terminalState.preferBash,
-          onClick = {
-            onToggleShell()
-            focusTerminalKeyboard(showIme = true)
-          },
-          label = {
-            Text(
-              text = if (terminalState.preferBash) "shell: bash" else "shell: sh",
-              style = MaterialTheme.typography.labelSmall,
-            )
-          },
-          modifier = Modifier.heightIn(min = 48.dp).testTag("terminal_shell_chip"),
-        )
-      }
-      SpecialKeyChip("${activeEcosystem.cliName} upd") {
-        onRunPackageOperation(
-          "Actualizando índices (${activeEcosystem.cliName})",
-          activeEcosystem.updateCommand(),
-          activeEcosystem,
-        )
-      }
-      SpecialKeyChip("${activeEcosystem.cliName} upg") {
-        onRunPackageOperation(
-          "Actualizando sistema (${activeEcosystem.cliName})",
-          activeEcosystem.upgradeCommand(),
-          activeEcosystem,
-        )
-      }
-      SpecialKeyChip("${activeEcosystem.cliName} nano") {
-        onRunPackageOperation(
-          "Instalando nano",
-          activeEcosystem.installCommand("nano"),
-          activeEcosystem,
-        )
-      }
-    }
+      },
+      onCopy = ::copyAllTerminalText,
+      onPaste = ::pasteFromClipboard,
+      onToggleCtrl = onToggleCtrl,
+      onToggleAlt = onToggleAlt,
+      onToggleShell = onToggleShell,
+      onZoomOut = onZoomOut,
+      onZoomIn = onZoomIn,
+      onRunPackageOperation = onRunPackageOperation,
+      onResetInputCounter = { resetInputCounter++ },
+      onFocusKeyboard = { focusTerminalKeyboard(showIme = true) },
+      onDismissKeyboard = { keyboardController?.hide() },
+    )
   }
-}
 
-private fun TerminalUiState.terminalThemeOrDefault(): TerminalColorTheme = theme
-
-@Composable
-private fun SpecialKeyChip(
-  label: String,
-  modifier: Modifier = Modifier,
-  onClick: () -> Unit,
-) {
-  OutlinedButton(
-    onClick = onClick,
-    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-    shape = RoundedCornerShape(10.dp),
-    modifier = modifier.heightIn(min = 48.dp),
-  ) {
-    Text(label, style = MaterialTheme.typography.labelSmall)
+  if (showCommandPalette) {
+    TerminalCommandPaletteDialog(
+      cartridge = activeCartridge,
+      ecosystem = activeEcosystem,
+      theme = theme,
+      onInjectCommand = { cmd ->
+        showCommandPalette = false
+        sendToTerminal(cmd)
+        focusTerminalKeyboard(showIme = true)
+        showTransientToast("Comando inyectado")
+      },
+      onRunCommand = { cmd ->
+        showCommandPalette = false
+        sendToTerminal("$cmd\r")
+        focusTerminalKeyboard(showIme = true)
+      },
+      onDismiss = { showCommandPalette = false },
+    )
   }
 }

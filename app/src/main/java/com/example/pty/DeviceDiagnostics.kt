@@ -233,6 +233,9 @@ object DeviceDiagnostics {
         test "${'$'}(realpath /bin/sh)" = "/bin/busybox"
       fi
       echo "cow-test" > /tmp/k_cow_probe
+      ln /tmp/k_cow_probe /tmp/k_cow_hardlink
+      test "${'$'}(cat /tmp/k_cow_hardlink)" = "cow-test"
+      rm -f /tmp/k_cow_hardlink /tmp/k_cow_probe
       echo "clon-diag" > /etc/hostname
       test "${'$'}(uname -n)" = "clon-diag"
       grep -q '^cpu ' /proc/stat
@@ -240,6 +243,9 @@ object DeviceDiagnostics {
       grep -qi 'processor' /proc/cpuinfo
       grep -q 'rootfs' /proc/mounts
       test -r /proc/uptime
+      if command -v stat >/dev/null 2>&1; then
+        stat /proc/uptime >/dev/null
+      fi
       mkdir -p /tmp/k_rmdir_test && echo x > /tmp/k_rmdir_test/f && rm -rf /tmp/k_rmdir_test
       mkdir -p /etc/apk_opq_test && touch /etc/apk_opq_test/a && rm -rf /etc/apk_opq_test && mkdir -p /etc/apk_opq_test
       ! ls -a /etc/apk_opq_test | grep -q '\.wh\.'

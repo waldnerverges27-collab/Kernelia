@@ -4,6 +4,7 @@
     <string name="nav_terminal">Terminal</string>
     <string name="nav_archivos">Archivos</string>
     <string name="nav_diagnostico">Diagnóstico</string>
+    <string name="nav_display">Display</string>
     <string name="banner_desc">Arquitectura de cartuchos Linux Kernelia</string>
     <string name="action_copy_report">Copiar reporte completo</string>
     <string name="action_run_probe">Ejecutar diagnóstico</string>

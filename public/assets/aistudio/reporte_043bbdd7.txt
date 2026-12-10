@@ -1,0 +1,202 @@
+$ apk add --no-cache tigervnc fluxbox xterm font-dejavu
+fetch https://dl-cdn.alpinelinux.org/alpine/v3.21/main/aarch64/APKINDEX.tar.gz
+fetch https://dl-cdn.alpinelinux.org/alpine/v3.21/community/aarch64/APKINDEX.tar.gz
+(1/81) Installing libxau (1.0.11-r4)
+7  0%                                                                           8(2/81) Installing libmd (1.1.0-r0)
+7  0%                                                                           8(3/81) Installing libbsd (0.12.2-r0)
+7  0%                                                                           8(4/81) Installing libxdmcp (1.1.5-r1)
+7  0%                                                                           8(5/81) Installing libxcb (1.16.1-r0)
+7  0%                                                                           8(6/81) Installing libx11 (1.8.10-r0)
+7  0%                                                                           87  1%                                                                           87  1% █                                                                         8(7/81) Installing libxext (1.3.6-r2)
+7  1% █                                                                         8(8/81) Installing libbz2 (1.0.8-r6)
+7  1% █                                                                         8(9/81) Installing brotli-libs (1.1.1-r0)
+7  1% █                                                                         8(10/81) Installing libpng (1.6.59-r0)
+7  1% █                                                                         8(11/81) Installing freetype (2.13.3-r0)
+7  1% █                                                                         87  2% █                                                                         8(12/81) Installing giflib (5.2.2-r2)
+7  2% █                                                                         8(13/81) Installing libid3tag (0.16.3-r0)
+7  2% █                                                                         8(14/81) Installing libjpeg-turbo (3.0.4-r0)
+7  2% █                                                                         8(15/81) Installing libsharpyuv (1.4.0-r0)
+7  2% █                                                                         8(16/81) Installing libwebp (1.4.0-r0)
+7  2% █                                                                         8(17/81) Installing zstd-libs (1.6.0-r1)
+7  2% █                                                                         8(18/81) Installing tiff (4.7.2-r0)
+7  2% █                                                                         8(19/81) Installing libwebpdemux (1.4.0-r0)
+7  2% ██                                                                        8(20/81) Installing imlib2 (1.12.3-r1)
+7  2% ██                                                                        87  3% ██                                                                        8(21/81) Installing libxrender (0.9.11-r5)
+7  3% ██                                                                        8(22/81) Installing libexpat (2.11.0-r0)
+7  3% ██                                                                        8(23/81) Installing fontconfig (2.15.0-r1)
+7  3% ██                                                                        8(24/81) Installing libxft (2.3.8-r3)
+7  3% ██                                                                        8(25/81) Installing libxinerama (1.1.5-r4)
+7  4% ██                                                                        8(26/81) Installing libice (1.1.1-r6)
+7  4% ██                                                                        8(27/81) Installing libuuid (2.40.4-r1)
+7  4% ███                                                                       8(28/81) Installing libsm (1.2.4-r4)
+7  4% ███                                                                       8(29/81) Installing libxt (1.3.1-r0)
+7  4% ███                                                                       8(30/81) Installing libxpm (3.5.19-r0)
+7  4% ███                                                                       8(31/81) Installing libxrandr (1.5.4-r1)
+7  4% ███                                                                       8(32/81) Installing libgcc (14.2.0-r4)
+7  4% ███                                                                       8(33/81) Installing libstdc++ (14.2.0-r4)
+7  4% ███                                                                       87  5% ███                                                                       8(34/81) Installing fluxbox (1.3.7-r7)
+7  5% ███                                                                       87  5% ████                                                                      8(35/81) Installing encodings (1.0.7-r1)
+7  5% ████                                                                      87  6% ████                                                                      8(36/81) Installing libfontenc (1.1.10-r0)
+7  6% ████                                                                      8(37/81) Installing mkfontscale (1.2.3-r1)
+7  6% ████                                                                      8(38/81) Installing font-dejavu (2.37-r5)
+7  6% ████                                                                      87  6% █████                                                                     87  7% █████                                                                     87  8% █████                                                                     87  8% ██████                                                                    87  9% ██████                                                                    8(39/81) Installing perl (5.40.4-r0)
+7  9% ██████                                                                    8ERROR: Failed to create usr/bin/perl5.40.4: Permission denied
+7  9% ██████                                                                    87  9% ███████                                                                   87 10% ███████                                                                   87 10% ████████                                                                  87 11% ████████                                                                  87 12% ████████                                                                  87 12% █████████                                                                 87 13% █████████                                                                 87 13% ██████████                                                                87 14% ██████████                                                                87 14% ███████████                                                               87 15% ███████████                                                               87 16% ███████████                                                               87 16% ████████████                                                              87 17% ████████████                                                              87 17% █████████████                                                             87 18% █████████████                                                             87 18% ██████████████                                                            87 19% ██████████████                                                            87 20% ██████████████                                                            87 20% ███████████████                                                           87 21% ███████████████                                                           8ERROR: perl-5.40.4-r0: failed to rename usr/bin/.apk.c09c14f71b1f053fe77baeb4fd2190a1ea5e327d20b28a2d to usr/bin/perl5.40.4.
+(40/81) Installing libxmu (1.2.1-r0)
+7 21% ███████████████                                                           8(41/81) Installing xauth (1.1.3-r0)
+7 21% ███████████████                                                           8(42/81) Installing mcookie (2.40.4-r1)
+7 21% ███████████████                                                           8(43/81) Installing xmodmap (1.0.11-r1)
+7 21% ███████████████                                                           8(44/81) Installing xrdb (1.2.2-r0)
+7 21% ███████████████                                                           8(45/81) Installing xinit (1.4.2-r1)
+7 21% ███████████████                                                           8(46/81) Installing libxkbfile (1.1.3-r0)
+7 21% ███████████████                                                           8(47/81) Installing xkbcomp (1.5.0-r0)
+7 21% ███████████████                                                           8(48/81) Installing xkeyboard-config (2.43-r0)
+7 21% ███████████████                                                           87 21% ████████████████                                                          87 22% ████████████████                                                          8(49/81) Installing libffi (3.8.2-r0)
+7 22% ████████████████                                                          8(50/81) Installing xz-libs (5.8.5-r0)
+7 22% ████████████████                                                          8(51/81) Installing libxml2 (2.13.9-r2)
+7 22% ████████████████                                                          87 23% █████████████████                                                         8(52/81) Installing llvm19-libs (19.1.4-r1)
+7 23% █████████████████                                                         87 24% █████████████████                                                         87 24% ██████████████████                                                        87 25% ██████████████████                                                        87 25% ███████████████████                                                       87 26% ███████████████████                                                       87 27% ████████████████████                                                      87 28% ████████████████████                                                      87 28% █████████████████████                                                     87 29% █████████████████████                                                     87 29% ██████████████████████                                                    87 30% ██████████████████████                                                    87 31% ██████████████████████                                                    87 31% ███████████████████████                                                   87 32% ███████████████████████                                                   87 32% ████████████████████████                                                  87 33% ████████████████████████                                                  87 33% █████████████████████████                                                 87 34% █████████████████████████                                                 87 35% █████████████████████████                                                 87 35% ██████████████████████████                                                87 36% ██████████████████████████                                                87 36% ███████████████████████████                                               87 37% ███████████████████████████                                               87 37% ████████████████████████████                                              87 38% ████████████████████████████                                              87 39% ████████████████████████████                                              87 39% █████████████████████████████                                             87 40% █████████████████████████████                                             87 40% ██████████████████████████████                                            87 41% ██████████████████████████████                                            87 41% ███████████████████████████████                                           87 42% ███████████████████████████████                                           87 43% ███████████████████████████████                                           87 43% ████████████████████████████████                                          87 44% ████████████████████████████████                                          87 44% █████████████████████████████████                                         87 45% █████████████████████████████████                                         87 45% ██████████████████████████████████                                        87 46% ██████████████████████████████████                                        87 47% ██████████████████████████████████                                        87 47% ███████████████████████████████████                                       87 48% ███████████████████████████████████                                       87 48% ████████████████████████████████████                                      87 49% ████████████████████████████████████                                      87 50% █████████████████████████████████████                                     87 51% █████████████████████████████████████                                     87 51% ██████████████████████████████████████                                    87 52% ██████████████████████████████████████                                    87 52% ███████████████████████████████████████                                   87 53% ███████████████████████████████████████                                   87 54% ███████████████████████████████████████                                   87 54% ████████████████████████████████████████                                  87 55% ████████████████████████████████████████                                  87 55% █████████████████████████████████████████                                 87 56% █████████████████████████████████████████                                 87 56% ██████████████████████████████████████████                                87 57% ██████████████████████████████████████████                                87 58% ██████████████████████████████████████████                                87 58% ███████████████████████████████████████████                               8ERROR: Failed to create usr/lib/libLLVM.so.19.1: I/O error
+ERROR: llvm19-libs-19.1.4-r1: IO ERROR
+(53/81) Installing hwdata-pci (0.393-r0)
+7 67% █████████████████████████████████████████████████                         8ERROR: hwdata-pci-0.393-r0: temporary error (try again later)
+(54/81) Installing libpciaccess (0.18.1-r0)
+7 67% ██████████████████████████████████████████████████                        8ERROR: libpciaccess-0.18.1-r0: temporary error (try again later)
+(55/81) Installing libdrm (2.4.123-r1)
+7 67% ██████████████████████████████████████████████████                        8ERROR: libdrm-2.4.123-r1: temporary error (try again later)
+(56/81) Installing libelf (0.191-r0)
+7 67% ██████████████████████████████████████████████████                        8ERROR: libelf-0.191-r0: temporary error (try again later)
+(57/81) Installing mesa-glapi (24.2.8-r0)
+7 67% ██████████████████████████████████████████████████                        8ERROR: mesa-glapi-24.2.8-r0: temporary error (try again later)
+(58/81) Installing libxshmfence (1.3.2-r6)
+7 68% ██████████████████████████████████████████████████                        8ERROR: libxshmfence-1.3.2-r6: temporary error (try again later)
+(59/81) Installing mesa (24.2.8-r0)
+7 68% ██████████████████████████████████████████████████                        8ERROR: mesa-24.2.8-r0: temporary error (try again later)
+(60/81) Installing libxfixes (6.0.1-r4)
+7 94% ██████████████████████████████████████████████████████████████████████    8ERROR: libxfixes-6.0.1-r4: temporary error (try again later)
+(61/81) Installing libxxf86vm (1.1.5-r6)
+7 94% ██████████████████████████████████████████████████████████████████████    8ERROR: libxxf86vm-1.1.5-r6: temporary error (try again later)
+(62/81) Installing mesa-gl (24.2.8-r0)
+7 94% ██████████████████████████████████████████████████████████████████████    8ERROR: mesa-gl-24.2.8-r0: temporary error (try again later)
+(63/81) Installing libxdamage (1.1.6-r5)
+7 95% ██████████████████████████████████████████████████████████████████████    8ERROR: libxdamage-1.1.6-r5: temporary error (try again later)
+(64/81) Installing libxfont2 (2.0.7-r0)
+7 95% ██████████████████████████████████████████████████████████████████████    8ERROR: libxfont2-2.0.7-r0: temporary error (try again later)
+(65/81) Installing libxtst (1.2.5-r0)
+7 95% ██████████████████████████████████████████████████████████████████████    8ERROR: libxtst-1.2.5-r0: temporary error (try again later)
+(66/81) Installing gmp (6.3.0-r2)
+7 95% ██████████████████████████████████████████████████████████████████████    8ERROR: gmp-6.3.0-r2: temporary error (try again later)
+(67/81) Installing nettle (3.10.2-r0)
+7 95% ██████████████████████████████████████████████████████████████████████    8(68/81) Installing libunistring (1.2-r0)
+7 95% ██████████████████████████████████████████████████████████████████████    87 95% ███████████████████████████████████████████████████████████████████████   8(69/81) Installing libidn2 (2.3.7-r0)
+7 96% ███████████████████████████████████████████████████████████████████████   8(70/81) Installing libtasn1 (4.21.0-r0)
+7 96% ███████████████████████████████████████████████████████████████████████   8(71/81) Installing p11-kit (0.26.2-r0)
+7 96% ███████████████████████████████████████████████████████████████████████   8ERROR: Failed to create usr/lib/libp11-kit.so.0.4.8: I/O error
+ERROR: p11-kit-0.26.2-r0: IO ERROR
+(72/81) Installing gnutls (3.8.14-r0)
+7 96% ███████████████████████████████████████████████████████████████████████   8ERROR: Failed to create usr/lib/libgnutls.so.30.43.0: I/O error
+ERROR: gnutls-3.8.14-r0: IO ERROR
+(73/81) Installing skalibs-libs (2.14.3.0-r0)
+7 97% ████████████████████████████████████████████████████████████████████████  8(74/81) Installing utmps-libs (0.1.2.3-r2)
+7 97% ████████████████████████████████████████████████████████████████████████  8(75/81) Installing linux-pam (1.6.1-r1)
+7 97% ████████████████████████████████████████████████████████████████████████  87 98% ████████████████████████████████████████████████████████████████████████  8(76/81) Installing pixman (0.43.4-r1)
+7 98% ████████████████████████████████████████████████████████████████████████  8(77/81) Installing tigervnc (1.13.1-r5)
+7 98% ████████████████████████████████████████████████████████████████████████  87 98% █████████████████████████████████████████████████████████████████████████ 87 99% █████████████████████████████████████████████████████████████████████████ 8(78/81) Installing ncurses-terminfo-base (6.5_p20241006-r3)
+7 99% █████████████████████████████████████████████████████████████████████████ 8(79/81) Installing libxaw (1.0.16-r1)
+7 99% █████████████████████████████████████████████████████████████████████████ 8(80/81) Installing libncursesw (6.5_p20241006-r3)
+7 99% █████████████████████████████████████████████████████████████████████████ 8(81/81) Installing xterm (396-r0)
+7 99% █████████████████████████████████████████████████████████████████████████ 87100% ██████████████████████████████████████████████████████████████████████████8Executing busybox-1.37.0-r15.trigger
+Executing fontconfig-2.15.0-r1.trigger
+Executing mkfontscale-1.2.3-r1.trigger
+18 errors; 90 MiB in 79 packages
+
+
+
+
+=== KERNELIA DIAGNOSTIC REPORT ===
+Fecha: 2026-12-09T22:03:43-0500
+Dispositivo: nubia NX729J
+Android: 15 (API 35) | targetSdk=36
+ABIs: arm64-v8a, armeabi-v7a, armeabi
+libkpty.so cargada: true 
+nativeLibraryDir: /data/app/~~c26eLO9TcyxoaBlvsC54cQ==/com.aistudio.kernelia.krmxzt-yzzlrtJNRA3nXpa_BrIYeQ==/lib/arm64
+filesDir: /data/user/0/com.aistudio.kernelia.krmxzt/files
+SELinux dominio: u:r:untrusted_app:s0:c134,c258,c512,c768 | enforcing: no legible
+Montaje /data: /: [ro,relatime] | /data: [rw,nosuid,nodev,noatime]
+Prueba PTY I/O (/system/bin/sh): OK -> KERNELIA_PTY_OK | uid=10646(u0_a646) gid=10646(u0_a646) groups=10646(u0_a646),3003(inet),9997(everybody),20646(u0_a646_cache),50646(all_a646),99909997 context=u:r:untrusted_app:s0:c134,c258,c512,c768
+Prueba PTY binaries/propio (libkprobe_exec.so): OK -> KERNELIA_NATIVE_LIB_EXEC_OK
+Prueba Userland ELF (libkexec.so -> filesDir): OK -> KERNELIA_USERLAND_ELF_OK
+Prueba Alpine BusyBox (PT_INTERP ld-musl): OK -> 3.21.10 | apk-tools 2.14.13, compiled for aarch64. | KERNELIA_ALPINE_PT_INTERP_OK
+Prueba COW + .wh.* + apk (Fase 6): Incompleto (ok=false, copyUp=true, wh=false, base=true, exit=1) -> KEXEC_PTRACE_EXIT code=1 | KEXEC_SYSCALLS total=243 shown=24: #219[x8=220@interp+0x48218 x0=0x11 x1=0x0 -> 23915] #220[x8=135@interp+0x51afc x0=0x2 x1=0x7178c80540 -> 0] #221[x8=135@interp+0x51afc x0=0x2 x1=0x7178c80610 -> 0] #222[x8=260@interp+0x60854 x0=0xffffffffffffffff x1=0x7178c8057c -> 23915] #223[x8=139@interp+0x51a7c x0=0x11 x1=0x7178e34b30 -> 23915] #224[x8=260@interp+0x60854 x0=0xffffffffffffffff x1=0x7178c8057c -> -10] #225[x8=135@interp+0x51ae0 x0=0x0 x1=0x7178d22378 -> 0] #226[x8=135@interp+0x51ac0 x0=0x0 x1=0x7178d22380 -> 0] #227[x8=220@interp+0x48218 x0=0x11 x1=0x0 -> 23916] #228[x8=135@interp+0x51afc x0=0x2 x1=0x7178c80540 -> 0] #229[x8=135@interp+0x51afc x0=0x2 x1=0x7178c80610 -> 0] #230[x8=260@interp+0x60854 x0=0xffffffffffffffff x1=0x7178c8057c -> 23916] #231[x8=139@interp+0x51a7c x0=0x11 x1=0x7178e34b30 -> 23916] #232[x8=260@interp+0x60854 x0=0xffffffffffffffff x1=0x7178c8057c -> -10] #233[x8=135@interp+0x51ae0 x0=0x0 x1=0x7178d22378 -> 0] #234[x8=135@interp+0x51ac0 x0=0x0 x1=0x7178d22380 -> 0] #235[x8=220@interp+0x48218 x0=0x11 x1=0x0 -> 23917] #236[x8=135@interp+0x51afc x0=0x2 x1=0x7178c80540 -> 0] #237[x8=135@interp+0x51afc x0=0x2 x1=0x7178c80610 -> 0] #238[x8=260@interp+0x60854 x0=0xffffffffffffffff x1=0x7178c8057c -> 23917] #239[x8=139@interp+0x51a7c x0=0x11 x1=0x7178e34b30 -> 23917] #240[x8=260@interp+0x60854 x0=0xffffffffffffffff x1=0x7178c8057c -> -10] #241[x8=79@interp+0x52930 x0=0xffffffffffffff9c x1=0x740e4396b8 -> -13] #242[x8=94@interp+0x206dc x0=0x1 x1=0x1 -> INFLIGHT]
+
+--- Pruebas de ejecución en memoria (Userland ELF / PROT_EXEC) ---
+  * anon_wx_mprotect: OK (OK (ret=42))
+  * anon_rwx_mmap: OK (OK (ret=42))
+  * filesdir_mmap_rx: OK (OK (ret=42))
+
+--- Binarios inspeccionados ---
+* libkpty.so: exists=true, mode=0755, size=22264, elf=ELF64 aarch64 ET_DYN (PIE/shared)
+  path=/data/app/~~c26eLO9TcyxoaBlvsC54cQ==/com.aistudio.kernelia.krmxzt-yzzlrtJNRA3nXpa_BrIYeQ==/lib/arm64/libkpty.so
+* libkexec.so (nativeLibraryDir): exists=true, mode=0755, size=89704, elf=ELF64 aarch64 ET_DYN (PIE/shared)
+  path=/data/app/~~c26eLO9TcyxoaBlvsC54cQ==/com.aistudio.kernelia.krmxzt-yzzlrtJNRA3nXpa_BrIYeQ==/lib/arm64/libkexec.so
+* libkprobe_exec.so (nativeLibraryDir): exists=true, mode=0755, size=4472, elf=ELF64 aarch64 ET_DYN (PIE/shared)
+  path=/data/app/~~c26eLO9TcyxoaBlvsC54cQ==/com.aistudio.kernelia.krmxzt-yzzlrtJNRA3nXpa_BrIYeQ==/lib/arm64/libkprobe_exec.so
+* libbusybox.so (nativeLibraryDir): exists=false, mode=---, size=0, elf=no existe
+  path=/data/app/~~c26eLO9TcyxoaBlvsC54cQ==/com.aistudio.kernelia.krmxzt-yzzlrtJNRA3nXpa_BrIYeQ==/lib/arm64/libbusybox.so
+* rootfs/bin/busybox: exists=true, mode=0755, size=919304, elf=ELF64 aarch64 ET_DYN (PIE/shared)
+  path=/data/user/0/com.aistudio.kernelia.krmxzt/files/kernelia/cartuchos/base-0.1.0/rootfs/bin/busybox
+* rootfs/lib/ld-musl-aarch64.so.1: exists=true, mode=0755, size=723480, elf=ELF64 aarch64 ET_DYN (PIE/shared)
+  path=/data/user/0/com.aistudio.kernelia.krmxzt/files/kernelia/cartuchos/base-0.1.0/rootfs/lib/ld-musl-aarch64.so.1
+* /system/bin/sh: exists=true, mode=0755, size=314480, elf=ELF64 aarch64 ET_DYN (PIE/shared)
+  path=/system/bin/sh
+
+--- Pruebas de syscalls paso a paso ---
+[1. /system/bin/sh] /system/bin/sh
+  Nota: Ejecución permitida (errno 0)
+    - open_ptmx: OK (0)
+    - tiocsptlck: OK (0)
+    - tiocgptn: OK (0)
+    - open_slave: OK (0)
+    - pipe_cloexec: OK (0)
+    - fork: OK (0)
+    - setsid: OK (0)
+    - tiocsctty: OK (0)
+    - chdir: OK (0)
+    - execve_direct: OK (0)
+    - memfd_create: OMITIDO
+    - memfd_write: OMITIDO
+    - execveat_memfd: OMITIDO
+    - execve_proc_fd: OMITIDO
+[2a. libkprobe_exec.so (nativeLibraryDir)] /data/app/~~c26eLO9TcyxoaBlvsC54cQ==/com.aistudio.kernelia.krmxzt-yzzlrtJNRA3nXpa_BrIYeQ==/lib/arm64/libkprobe_exec.so
+  Nota: Ejecución permitida (errno 0)
+    - open_ptmx: OK (0)
+    - tiocsptlck: OK (0)
+    - tiocgptn: OK (0)
+    - open_slave: OK (0)
+    - pipe_cloexec: OK (0)
+    - fork: OK (0)
+    - setsid: OK (0)
+    - tiocsctty: OK (0)
+    - chdir: OK (0)
+    - execve_direct: OK (0)
+    - memfd_create: OMITIDO
+    - memfd_write: OMITIDO
+    - execveat_memfd: OMITIDO
+    - execve_proc_fd: OMITIDO
+[2b. libbusybox.so (nativeLibraryDir)] /data/app/~~c26eLO9TcyxoaBlvsC54cQ==/com.aistudio.kernelia.krmxzt-yzzlrtJNRA3nXpa_BrIYeQ==/lib/arm64/libbusybox.so
+  Nota: No encontrado en nativeLibraryDir (APK actual sin libbusybox.so precompilado).
+[3. Probe en filesDir (app_data_file)] /data/user/0/com.aistudio.kernelia.krmxzt/files/kernelia_exec_probe.sh
+  Nota: Paso 'execve_direct' devolvió errno 13 (Permission denied)
+    - open_ptmx: OK (0)
+    - tiocsptlck: OK (0)
+    - tiocgptn: OK (0)
+    - open_slave: OK (0)
+    - pipe_cloexec: OK (0)
+    - fork: OK (0)
+    - setsid: OK (0)
+    - tiocsctty: OK (0)
+    - chdir: OK (0)
+    - execve_direct: ERRNO 13 (Permission denied)
+    - memfd_create: OK (0)
+    - memfd_write: OK (0)
+    - execveat_memfd: ERRNO 13 (Permission denied)
+    - execve_proc_fd: ERRNO 13 (Permission denied)

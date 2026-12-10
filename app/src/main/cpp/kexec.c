@@ -749,6 +749,14 @@ int main(int argc, char **argv, char **envp) {
     cfg.trace_errors = trace;
     cfg.host_uid = getuid();
     cfg.host_gid = getgid();
+    const char *xray_env = getenv("KERNELIA_XRAY_PATH");
+    if (xray_env && xray_env[0] != '\0') {
+      snprintf(cfg.telemetry_path, sizeof(cfg.telemetry_path), "%s", xray_env);
+    }
+    const char *sock_env = getenv("KERNELIA_SOCK_DIR");
+    if (sock_env && sock_env[0] != '\0') {
+      snprintf(cfg.sock_dir, sizeof(cfg.sock_dir), "%s", sock_env);
+    }
 
     fflush(NULL);
     pid_t child = fork();

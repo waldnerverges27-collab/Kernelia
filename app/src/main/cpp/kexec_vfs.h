@@ -75,6 +75,8 @@ typedef struct {
   char raw_upper_dir[512];
   char raw_root_dir[512];
   char virtual_hostname[65];
+  char telemetry_path[512];
+  char sock_dir[256];
   int hostname_overridden;
   int has_cow;
   int has_vfs;

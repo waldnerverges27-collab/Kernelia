@@ -58,7 +58,8 @@ Funciones JNI expuestas bajo `com.example.pty.KptyNative`:
    - **Virtualización `/proc` y dispositivos:** Sintetiza `/proc/mounts`, `/proc/self/mounts`, `/proc/*/mountinfo` y `/proc/filesystems` (`.kexec_filesystems`), además de `/proc/{stat,uptime,loadavg,version,meminfo,cpuinfo}` cuando el acceso del host falla en `.kexec_*`. En `__NR_mknodat` bajo `KERNELIA_FAKE_ROOT=1`, crea nodos virtuales vacíos para dispositivos de bloque/carácter (`S_ISCHR`/`S_ISBLK`) de forma que `dpkg`, `tar` y `pacman` no fallen por `-EPERM`, y valida existencia VFS real en `__NR_fchownat` (`0` o `-ENOENT`).
    - **Operaciones COW en tiempo real:** *Copy-up* automático en `openat` de escritura/truncado, `truncate`, `utimensat`, `fchmodat`, `linkat` y `renameat`; creación de `.wh.*` en `unlinkat` cuando el elemento existe en `lower`; `getdents64` fusionado (`upper` + `lower` filtrando `.wh.*`) y `getcwd` virtualizado.
    - **Encadenamiento `execve`/`execveat`:** Intercepta `execve`, `execveat` y llamadas a `/proc/self/exe` (clave en BusyBox), resuelve scripts *shebang* (`#!`) y reescribe la llamada hacia `libkexec.so --kexec-bin ... --kexec-vpath ...` usando memoria segura bajo `regs.sp` y preservando `x1..x4` al salir.
-   - **Modo `KERNELIA_FAKE_ROOT=1`:** Emula `uid/euid/gid/egid = 0` en syscalls y vector auxiliar `auxv` para habilitar gestores de paquetes (`apk`, `dpkg`/`apt`, `pacman`) sin acceso `root`.
+    - **Modo `KERNELIA_FAKE_ROOT=1`:** Emula `uid/euid/gid/egid = 0` en syscalls y vector auxiliar `auxv` para habilitar gestores de paquetes (`apk`, `dpkg`/`apt`, `pacman`) sin acceso `root`.
+    - **Virtualización de sockets `AF_UNIX` (`__NR_bind` / `__NR_connect`):** Reescribe sockets Unix locales (p. ej. `/tmp/.X11-unix/X1`, D-Bus y Wayland) a través del VFS COW, y cuando la ruta física excede `UNIX_PATH_MAX` (~106 bytes en Android) los mapea de forma determinista con hash **FNV-1a** bajo `KERNELIA_SOCK_DIR`.
 
 ---
 
@@ -73,7 +74,7 @@ Funciones JNI expuestas bajo `com.example.pty.KptyNative`:
   - Lectura combinada con **resolución `usr-merge`**: recorre componente por componente `upper` + `lower` + *whiteouts* `.wh.*` y sigue symlinks intermedios (ej. `/bin -> usr/bin` en Debian 12+/Ubuntu/Arch cuando el binario modificado vive en `upper/usr/bin`).
   - Escritura (*copy-up*): toda modificación en un clon se guarda exclusivamente en `upper` sin alterar la base.
 - **Compatibilidad multi-distro (`ensureDistroCompatibilityFiles`, `clearPackageCache` y `buildEnvironment`):**
-  - Configura `LANG=C.UTF-8`, `LC_ALL=C.UTF-8`, `TMPDIR=/tmp` y crea `/tmp`, `/var/tmp`, `/dev/shm` y `/run` en el cartucho.
+  - Configura `LANG=C.UTF-8`, `LC_ALL=C.UTF-8`, `TMPDIR=/tmp`, `DISPLAY=:1`, `XDG_RUNTIME_DIR=/run/user/0`, `NO_AT_BRIDGE=1` y `KERNELIA_SOCK_DIR`, creando `/tmp/.X11-unix`, `/var/tmp`, `/dev/shm` y `/run/user/0` en el cartucho.
   - En cartuchos **APT/Debian/Ubuntu**, crea los directorios de estado (`var/lib/apt/lists/partial`, `var/cache/apt/archives/partial`, `var/lib/dpkg/{updates,info}`, `var/log/apt`), escribe automáticamente `/etc/apt/apt.conf.d/99kernelia-rootless.conf` (`APT::Sandbox::User "root";` + `DPkg::Options { "--force-unsafe-io"; };`), detecta tanto `/etc/apt/sources.list` como archivos **DEB822** (`/etc/apt/sources.list.d/{debian,ubuntu}.sources`) e indexa la caché `/var/lib/apt/lists/*_Packages` en el catálogo.
   - En cartuchos **Arch/Pacman**, crea `/var/lib/pacman/sync`, `/var/cache/pacman/pkg`, `/var/log`, inyecta `DisableSandbox` comentando `DownloadUser` en `/etc/pacman.conf` y ofrece *presets* rápidos de *mirrors* Arch Linux ARM en `/etc/pacman.d/mirrorlist`.
   - En cartuchos **`glibc`**, garantiza un `/etc/nsswitch.conf` funcional (`files dns`) si falta o si depende exclusivamente de `systemd-resolved`.
@@ -97,26 +98,29 @@ Funciones JNI expuestas bajo `com.example.pty.KptyNative`:
 
 ---
 
-## 4. Progreso de fases recientes (Fase 6 completada -> Fase 7: `glibc` parcheada)
+## 4. Progreso de fases recientes (Fase 7 y Fase 8 implementadas en código/NDK)
 
-- **Fase 6 (Completada):** Centro de paquetes COW multi-ecosistema (`apk`, `apt`, `pacman`), lectura de `/etc/apk/world` y archivos comprimidos `APKINDEX.*.tar.gz`, perfiles rápidos, selector de *mirrors* y canal `@testing`, además de limpieza selectiva de `/var/cache/apk` y endurecimiento de `AT_RANDOM` / `/proc/{meminfo,cpuinfo}` / `close_range`.
-- **Fase 7 (En progreso — previa al soporte gráfico Fase 8):** Capa **`glibc` parcheada y compatibilidad multi-distro** (`Debian` / `Ubuntu` / `Arch Linux ARM` / `Fedora` sin `chroot`). Ver diseño completo en [`docs/FASE7_GLIBC_PARCHEADA.md`](FASE7_GLIBC_PARCHEADA.md) y kit fuente en `scripts/parches/glibc/`.
-  1. **Ya implementado:** `virtual_chroot` en `kexec_vfs.c`, `/proc/mounts`, `mountinfo` y `/proc/filesystems` sintéticos, `mknodat` virtual, validación VFS en `fchownat` + blindaje `-ENOSYS` (`clone3`, `fchmodat2`, `openat2`, `pkey_*`, `landlock_*`, `io_uring_*`, `memfd_secret`, `futex_waitv`), búsqueda multiarch de `libkpatch_glibc.so` en `kexec.c`, interceptor COW C completo en `kernelia_glibc_cow.c`, extractor `.tar.xz`/`.tar.gz`/`.tar` resiliente con descarga/importación directa en **`distro-cow`** (`DISTRO AISLADA`), soporte **DEB822 `.sources` + catálogo APT cacheado**, **Pacman `DisableSandbox` + *mirrors* Arch ARM**, `/dev/shm` + `distroSummary`, resolución `usr-merge` COW, shells `bash`/`dash`/`sh`, `C.UTF-8`/`TMPDIR`, caché/bundles por ecosistema y configuración automática APT/`nsswitch.conf`.
-  2. **Pendiente validación en hardware:** Compilar `libkpatch_glibc.so` / `glibc` parcheada en host Linux con `scripts/build-glibc-arm64.sh`, importar rootfs Debian/Ubuntu/Arch `.tar.xz` y validar `apt-get` / `pacman` reales sobre dispositivo ARM64.
-- **Fase 8 (Futura):** Soporte gráfico opcional (Wayland / Xwayland / Termux-X11).
+- **Fase 6 (Completada):** Centro de paquetes COW multi-ecosistema (`apk`, `apt`, `pacman`), lectura de `/etc/apk/world` y archivos comprimidos `APKINDEX.*.tar.gz`, perfiles rápidos, selector de *mirrors* y canales (`@testing`), limpieza selectiva de `/var/cache/apk` y endurecimiento de `AT_RANDOM` / `/proc/{meminfo,cpuinfo}` / `close_range`.
+- **Modernización UI de Terminal — Olas 1, 2 y 3 (Completadas):** Rediseño exclusivo para arquitectura COW/kexec documentado en [`docs/MODERNIZACION_UI_TERMINAL.md`](MODERNIZACION_UI_TERMINAL.md):
+  1. **Pulso COW en Vivo (`TerminalHeaderChrome.kt`):** Reemplaza los 3 puntos genéricos por indicador de deltas (`BASE RO` / `COW 0Δ` / `+NΔ · Mwh`), acceso directo al inspector COW y refresco automático tras ejecutar comandos (`scheduleCowPulseRefresh()`).
+  2. **Puck Táctil 360° (`TerminalTrackpadPuck.kt`):** Trackpad radial flotante para cursor/historial (`↑/↓/←/→` con soporte DECCKM, tap=`TAB`, doble tap=`ENTER`).
+  3. **Barra Camaleónica (`TerminalAdaptiveDeck.kt`):** Detección automática de `Alt-Screen` (`TUI`: `ESC`, `^O`, `^X`, `^W`, `^K`, `PGUP/PGDN`) y filtros de categoría (`Auto`, `Nav`, `Símbolos`, `Cartucho`).
+  4. **Paleta Contextual (`TerminalCommandPalette.kt`):** Recetas buscables adaptadas a `apk`/`apt`/`pacman` con botones **Inyectar** (sin `\r`) y **Ejecutar**.
+  5. **Cápsulas Semánticas Zero-Hook + Diff COW por comando (`TerminalTelemetryModels.kt`, `TerminalCapsulesView.kt`):** Alterna entre **VT100** y **Cápsulas**, agrupa cada comando con salida colapsable, acciones (*Re-ejecutar*, *Copiar*, *Guardar .sh*) y delta COW por comando (`+nuevo`, `~copy-up`, `-whiteout`).
+  6. **Rayos-X del Kernel Virtual (`kexec_vfs.c`, `TerminalXRayBar.kt`):** Telemetría atómica JSON vía `KERNELIA_XRAY_PATH` (`syscalls`, `seccomp`, `vfs`, `execs`, `procs`, `lastNr`) visible en vivo desde la cabecera de la terminal.
+  7. **Split Dual-Cartucho + Broadcast Diff (`TerminalSplitPane.kt`, `KerneliaViewModel.kt`):** Dos sesiones PTY concurrentes de cartuchos distintos lado a lado (`>= 600.dp`) o apiladas (`< 600.dp`), con envío sincronizado opcional (*Broadcast Input*) y comparación en vivo línea a línea.
+- **Fase 7 (`glibc` parcheada y compatibilidad multi-distro):** Ver diseño en [`docs/FASE7_GLIBC_PARCHEADA.md`](FASE7_GLIBC_PARCHEADA.md) y kit fuente en `scripts/parches/glibc/`.
+  1. **Implementado:** `virtual_chroot` en `kexec_vfs.c`, `/proc/mounts`, `mountinfo` y `/proc/filesystems` sintéticos, `mknodat` virtual, validación VFS en `fchownat` + blindaje `-ENOSYS`, búsqueda multiarch de `libkpatch_glibc.so` en `kexec.c`, interceptor COW C completo en `kernelia_glibc_cow.c`, extractor `.tar.xz`/`.tar.gz`/`.tar` en **`distro-cow`** (`DISTRO AISLADA`), **DEB822 `.sources` + catálogo APT**, **Pacman `DisableSandbox`**, resolución `usr-merge` COW y shells `bash`/`dash`/`sh`.
+  2. **Pendiente validación en hardware:** Compilar `libkpatch_glibc.so` / `glibc` parcheada en host Linux con `scripts/build-glibc-arm64.sh` y validar `apt-get` / `pacman` reales sobre dispositivo ARM64.
+- **Fase 8 — Entorno Gráfico (`Display` + `AF_UNIX` + RFB 3.8 nativo):** Documentado en [`docs/FASE8_DISPLAY_GRAFICO.md`](FASE8_DISPLAY_GRAFICO.md).
+  1. **Implementado:** Virtualización `AF_UNIX` (`__NR_bind`/`__NR_connect`) en `kexec_vfs.c` con mapeo determinista FNV-1a a `KERNELIA_SOCK_DIR`, variables `DISPLAY=:1` / `XDG_RUNTIME_DIR=/run/user/0`, cliente binario puro **`RfbClient.kt`** (RFB 3.8 `SEC_NONE` + `SEC_VNC_AUTH` DES + `Raw`/`CopyRect`/`DesktopSize` + `ServerCutText`), `DisplayModels.kt` con bootstrap multi-distro (`tigervnc` + `fluxbox` + `xterm`) y nueva pestaña Compose **`DisplayScreen.kt`** con visor táctil + puente de teclado.
+  2. **Pendiente validación en hardware:** Instalar `tigervnc` + `fluxbox` + `xterm` desde **Display -> Instalar escritorio** y validar sesión gráfica real `:1` en dispositivo Android 15.
+- **Fase 9 (Futura):** Puente nativo Wayland `wl_shm` + audio PipeWire/PulseAudio hacia `AudioTrack`.
 
 ---
 
 ## 5. Pruebas automatizadas actuales
 
-- `app/src/test/java/com/example/KerneliaCoreTest.kt`:
-  - Ciclo completo COW (lectura `LOWER`, escritura `COPY_UP`, borrado `.wh.*`, `resetCloneUpper` sin tocar la base, directorios opacos `.wh..wh..opq` incluido opaco en raíz).
-  - Aislamiento **`distro-cow`** en rootfs importados (`.tar.xz` Debian sin filtración de Alpine `base-0.1.0`, herencia de `lowerPath` al clonar y reubicación segura al eliminar el cartucho padre).
-  - Resolución COW **`usr-merge`** (`/bin -> usr/bin`), detección de `bash` multi-distro, perfiles/caché (`apk`/`apt`/`pacman`), fuentes **DEB822** (`ubuntu.sources`) + catálogo APT (`_Packages`), inyección **`DisableSandbox`** + *mirrorlist* Arch ARM, identidad `/etc/os-release` y provisión automática de `99kernelia-rootless.conf` / `nsswitch.conf` / `/dev/shm` / `LANG=C.UTF-8`.
-  - Migración segura de `busybox` a `busybox.anterior`.
-  - Validación de reportes `LaunchReport` y `MemExecProbeEntry`.
-  - Emulador `Vt100Emulator` (UTF-8 partido entre chunks, `resize`, alt-screen `?1049h`, xterm-256 y DECCKM).
-  - Generador ELF64 `Arm64ElfBuilder`.
-  - Parser `latest-releases.yaml` de Alpine, extractor **`.tar.gz` y `.tar.xz`** (directorios `0555`, symlinks *usr-merge* emitidos antes de su destino, *hardlinks* diferidos, symlinks absolutos normalizados, rechazo de *path traversal* `../`) y exportación/importación de clones COW (`CartridgeArchive`).
-- `app/src/test/java/com/example/ExampleRobolectricTest.kt`:
-  - Flujo UI completo con Compose + Robolectric: clonar cartucho COW, navegar por **Cartuchos**, **Archivos**, **Diagnóstico** y **Terminal**.
+- `app/src/test/java/com/example/KerneliaCoreTest.kt`: Motor COW (`LOWER`/`COPY_UP`/`.wh.*`/`.wh..wh..opq`), aislamiento `distro-cow`, `usr-merge`, multi-distro (`apt`/`pacman`/`apk`), `Vt100Emulator`, `Arm64ElfBuilder`, extractor TAR/PAX `.tar.gz`/`.tar.xz` y `CartridgeArchive`.
+- `app/src/test/java/com/example/ExampleUnitTest.kt`: Paleta contextual, parseo JSON Rayos-X, delta COW por comando, `stripAnsiForCapsule`, `computeTerminalPaneDiff`, planes de escritorio X11 (`APK`/`APT`/`PACMAN`), cifrado VNC DES (`reverseKeyBits`/`encryptVncChallenge`) y protocolo binario **`RfbClient`** sobre `ServerSocket` real (`Raw`, `CopyRect`, `DesktopSize`, `ServerCutText`, `PointerEvent`, `KeyEvent`).
+- `app/src/test/java/com/example/ExampleRobolectricTest.kt`: Flujos UI Compose completos (**Cartuchos**, **Archivos**, **Diagnóstico**, **Terminal** con Olas 1–3 y Split Dual-Cartucho, Centro de paquetes y pestaña **Display**).

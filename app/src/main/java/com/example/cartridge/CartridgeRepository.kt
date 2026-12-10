@@ -218,6 +218,15 @@ class CartridgeRepository(
     return runCatching { Os.readlink(file.absolutePath) }.getOrNull()
   }
 
+  fun findFirstVirtualBinary(cartridge: CartridgeInfo, virtualPaths: List<String>): String? {
+    for (vpath in virtualPaths) {
+      val resolved = resolvePhysicalFile(cartridge, vpath) ?: continue
+      val canon = runCatching { resolved.canonicalFile }.getOrDefault(resolved)
+      if (canon.isFile || resolved.exists()) return vpath
+    }
+    return null
+  }
+
   fun hasBashInstalled(cartridge: CartridgeInfo? = null): Boolean {
     val bashFile = if (cartridge != null) {
       resolvePhysicalFile(cartridge, "/bin/bash")
@@ -568,6 +577,11 @@ class CartridgeRepository(
       }
     )
     put("KERNELIA_CARTRIDGE", cartridge.id)
+    put("DISPLAY", ":1")
+    put("XDG_RUNTIME_DIR", "/run/user/0")
+    put("NO_AT_BRIDGE", "1")
+    val sockDir = File(baseDir, "ks").apply { mkdirs() }
+    put("KERNELIA_SOCK_DIR", sockDir.absolutePath)
     if (usesKexecGuest) {
       put("KERNELIA_FAKE_ROOT", "1")
     }
@@ -590,7 +604,7 @@ class CartridgeRepository(
     } else {
       File(cartridge.upperPath ?: cartridge.lowerPath)
     }
-    listOf("tmp", "var/tmp", "dev/shm", "run").forEach { rel ->
+    listOf("tmp", "tmp/.X11-unix", "var/tmp", "dev/shm", "run", "run/user/0").forEach { rel ->
       File(targetRoot, rel).mkdirs()
     }
 
